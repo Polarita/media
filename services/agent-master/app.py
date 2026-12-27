@@ -366,7 +366,7 @@ def tool_qc_verify(video_path: str) -> dict[str, Any]:
 
 @mcp.register(
     name="publish_jellyfin",
-    description="Zkopiruje master do knihovny, vytvori Jellyfin .nfo metadata a spusti sken knihoven.",
+    description="Publikuje master (nebo jen artwork s artwork_only=true), poster.jpg, fanart.jpg a Jellyfin .nfo metadata a spusti sken knihoven.",
     input_schema={
         "type": "object",
         "properties": {
@@ -375,20 +375,68 @@ def tool_qc_verify(video_path: str) -> dict[str, Any]:
             "title": {"type": "string"},
             "year": {"type": "string", "default": ""},
             "plot": {"type": "string", "default": ""},
+            "poster_path": {"type": "string"},
+            "fanart_path": {"type": "string"},
+            "genres": {"type": "array", "items": {"type": "string"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "artwork_only": {"type": "boolean", "default": False},
         },
         "required": ["video_path", "dest_dir", "title"],
     },
 )
-def tool_publish_jellyfin(video_path: str, dest_dir: str, title: str, year: str = "", plot: str = "") -> dict[str, Any]:
+def tool_publish_jellyfin(
+    video_path: str,
+    dest_dir: str,
+    title: str,
+    year: str = "",
+    plot: str = "",
+    poster_path: Optional[str] = None,
+    fanart_path: Optional[str] = None,
+    genres: Optional[list[str]] = None,
+    tags: Optional[list[str]] = None,
+    artwork_only: bool = False,
+) -> dict[str, Any]:
     src = _safe_path(video_path)
     dst_dir = _safe_path(dest_dir)
     if not src.is_file():
-        raise FileNotFoundError(f"Master nenalezen: {src}")
+        raise FileNotFoundError(f"Video nenalezeno: {src}")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_file = dst_dir / src.name
-    if dst_file.resolve() != src.resolve():
+    written_files: list[str] = []
+
+    if not artwork_only and dst_file.resolve() != src.resolve():
         shutil.copy2(str(src), str(dst_file))
+        written_files.append(str(dst_file))
+
+    stem = dst_file.stem
+    copied_poster: list[str] = []
+    if poster_path:
+        pp = _safe_path(poster_path)
+        if pp.is_file():
+            for tgt in (dst_dir / "poster.jpg", dst_dir / f"{stem}-poster.jpg"):
+                if tgt.resolve() != pp.resolve():
+                    shutil.copy2(str(pp), str(tgt))
+                copied_poster.append(str(tgt))
+                written_files.append(str(tgt))
+
+    copied_fanart: list[str] = []
+    if fanart_path:
+        fp = _safe_path(fanart_path)
+        if fp.is_file():
+            for tgt in (dst_dir / "fanart.jpg", dst_dir / f"{stem}-fanart.jpg"):
+                if tgt.resolve() != fp.resolve():
+                    shutil.copy2(str(fp), str(tgt))
+                copied_fanart.append(str(tgt))
+                written_files.append(str(tgt))
+
     nfo = dst_file.with_suffix(".nfo")
+    genre_xml = "".join(f"  <genre>{escape(str(g))}</genre>\n" for g in (genres or []))
+    tag_xml = "".join(f"  <tag>{escape(str(t))}</tag>\n" for t in (tags or []))
+    art_xml = ""
+    if copied_poster:
+        art_xml += "  <thumb>poster.jpg</thumb>\n"
+    if copied_fanart:
+        art_xml += "  <fanart>\n    <thumb>fanart.jpg</thumb>\n  </fanart>\n"
     nfo.write_text(
         f'<?xml version="1.0" encoding="utf-8"?>\n'
         f"<movie>\n"
@@ -396,9 +444,12 @@ def tool_publish_jellyfin(video_path: str, dest_dir: str, title: str, year: str 
         f"  <year>{escape(year)}</year>\n"
         f"  <plot>{escape(plot or 'Restaurováno a sestříháno v KinoLab Studio 2027.')}</plot>\n"
         f"  <studio>KinoLab Studio 2027</studio>\n"
+        f"{genre_xml}{tag_xml}{art_xml}"
         f"</movie>\n",
         encoding="utf-8",
     )
+    written_files.append(str(nfo))
+
     refresh_http: int | None = None
     if JELLYFIN_KEY_PATH.is_file():
         key = JELLYFIN_KEY_PATH.read_text(encoding="utf-8").strip()
@@ -409,7 +460,15 @@ def tool_publish_jellyfin(video_path: str, dest_dir: str, title: str, year: str 
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             refresh_http = resp.status
-    return {"published_path": str(dst_file), "nfo_path": str(nfo), "jellyfin_refresh_http": refresh_http}
+    return {
+        "published_path": str(dst_file),
+        "artwork_only": artwork_only,
+        "nfo_path": str(nfo),
+        "posters": copied_poster,
+        "fanart": copied_fanart,
+        "written_files": written_files,
+        "jellyfin_refresh_http": refresh_http,
+    }
 
 
 app.include_router(mcp.router())

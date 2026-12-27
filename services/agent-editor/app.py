@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -268,7 +269,8 @@ app.include_router(mcp.router())
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "kinolab-editor", "tools": list(mcp.tools.keys())}
+    vlm_url = os.environ.get("VLM_API_URL", "").strip()
+    return {"status": "ok", "service": "kinolab-editor", "tools": list(mcp.tools.keys()), "vlm_configured": bool(vlm_url), "vlm_model": os.environ.get("VLM_MODEL", "")}
 
 
 @mcp.register(

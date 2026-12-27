@@ -793,3 +793,60 @@ def api_generate_artwork(pid: str, req: ArtworkReq = ArtworkReq()) -> dict[str, 
     proj.assets.photocraft_project = res.get("photocraft_project")
     _save_project(proj)
     return {"artwork": res, "project": proj.model_dump()}
+
+
+class PublishJellyfinReq(BaseModel):
+    artwork_only: bool = True
+    dest_dir: Optional[str] = None
+
+
+@app.post("/api/projects/{pid}/publish-jellyfin")
+def api_publish_jellyfin(pid: str, req: PublishJellyfinReq = PublishJellyfinReq()) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.script:
+        raise HTTPException(status_code=400, detail="Chybi rezijni scenar.")
+
+    # Auto-generate artwork via PhotoCraft if missing
+    if not proj.assets.poster_jpg or not Path(proj.assets.poster_jpg).is_file():
+        aw_res = MCP_AGENTS["photocraft"].call_tool(
+            "generate_film_artwork",
+            {
+                "project_id": pid,
+                "title": proj.script.intro.title or proj.script.title,
+                "subtitle": proj.script.intro.subtitle or "",
+                "year": proj.script.intro.year or proj.script.year or "",
+                "style": proj.script.style,
+            },
+            timeout=180.0,
+        )
+        proj.assets.poster_jpg = aw_res.get("poster_jpg")
+        proj.assets.fanart_jpg = aw_res.get("fanart_jpg")
+        proj.assets.photocraft_project = aw_res.get("photocraft_project")
+        _save_project(proj)
+
+    target_video = (
+        proj.assets.master_mp4
+        if (not req.artwork_only and proj.assets.master_mp4 and Path(proj.assets.master_mp4).is_file())
+        else proj.input_path
+    )
+    dest_dir = req.dest_dir or str(Path(target_video).parent)
+    try:
+        res = MCP_AGENTS["master"].call_tool(
+            "publish_jellyfin",
+            {
+                "video_path": target_video,
+                "dest_dir": dest_dir,
+                "title": proj.script.title,
+                "year": proj.script.year or "",
+                "plot": proj.script.description or f"{proj.script.title} — restaurováno v KinoLab Studio 2027.",
+                "poster_path": proj.assets.poster_jpg,
+                "fanart_path": proj.assets.fanart_jpg,
+                "genres": ["Rodinný archiv", "Dokument"],
+                "tags": ["KinoLab Studio 2027", proj.script.style],
+                "artwork_only": req.artwork_only,
+            },
+            timeout=120.0,
+        )
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"publish": res, "project": proj.model_dump()}

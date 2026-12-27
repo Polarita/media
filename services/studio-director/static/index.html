@@ -146,6 +146,7 @@
           <div class="row">
             <button onclick="exportArtCraft()">🎬 Export (.fcproj / .ecproj / .scraft)</button>
             <button class="sec" onclick="generateArtwork()">🖼 Plakát &amp; Fanart (PhotoCraft)</button>
+            <button class="sec" onclick="publishJellyfin()">📺 Publikovat do Jellyfinu</button>
             <a id="dlFcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .fcproj</a>
             <a id="dlEcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .ecproj</a>
             <a id="dlScraft" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .scraft</a>
@@ -527,6 +528,18 @@ async function generateArtwork() {
     log('Artwork hotový (PhotoCraft).');
     openProject(res.project);
   } catch (e) { log('Chyba artworku: ' + e.message); alert(e.message); }
+}
+
+async function publishJellyfin() {
+  if (!currentProject) return;
+  try {
+    log('Publikuji poster.jpg, fanart.jpg a .nfo do Jellyfinu…');
+    const res = await api(`/api/projects/${currentProject.project_id}/publish-jellyfin`, {method:'POST', body: JSON.stringify({artwork_only: true})});
+    const p = res.publish || {};
+    document.getElementById('artcraftMeta').textContent = `Jellyfin OK (HTTP ${p.jellyfin_refresh_http}) · soubory: ${(p.written_files || []).length}`;
+    log(`Publikováno do Jellyfinu (HTTP ${p.jellyfin_refresh_http}).`);
+    openProject(res.project);
+  } catch (e) { log('Chyba publikace do Jellyfinu: ' + e.message); alert(e.message); }
 }
 
 loadAgents(); loadDir(); loadProjects();

@@ -72,6 +72,18 @@ def _compute_warmth(bgr: np.ndarray, is_bw: bool) -> float:
     return round(max(-40.0, min(40.0, b_shift + 0.35 * a_shift)), 2)
 
 
+def _detect_outdoor_sky(bgr: np.ndarray, is_bw: bool) -> bool:
+    if is_bw:
+        return False
+    h = bgr.shape[0]
+    top = bgr[: max(1, h // 3), :, :]
+    hsv = cv2.cvtColor(top, cv2.COLOR_BGR2HSV).astype(np.float32)
+    val_mean = float(np.mean(hsv[:, :, 2]))
+    lab_top = cv2.cvtColor(top, cv2.COLOR_BGR2LAB).astype(np.float32)
+    b_mean = float(np.mean(lab_top[:, :, 2]) - 128.0)
+    return val_mean >= 138.0 and b_mean <= 2.5
+
+
 def _try_vlm_caption(bgr: np.ndarray, vlm_url: str, vlm_model: str, vlm_key: str) -> Optional[str]:
     if not vlm_url:
         return None
@@ -83,33 +95,50 @@ def _try_vlm_caption(bgr: np.ndarray, vlm_url: str, vlm_model: str, vlm_key: str
         if not ok:
             return None
         b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-        endpoint = vlm_url.rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/chat/completions"
-        payload = {
-            "model": vlm_model or "gpt-4o-mini",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "Popiš jednou stručnou českou větou (max 18 slov) co je na tomto filmovém záběru (prostředí, osoby, nálada, světlo) pro výběr filmové hudby.",
-                        },
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                    ],
-                }
-            ],
-            "max_tokens": 80,
-            "temperature": 0.2,
-        }
-        headers = {"Content-Type": "application/json"}
-        if vlm_key:
-            headers["Authorization"] = f"Bearer {vlm_key}"
+        prompt = (
+            "Popiš jednou stručnou českou větou (max 18 slov) co je na tomto filmovém záběru "
+            "(prostředí, osoby, předměty, nálada, světlo) pro výběr filmové hudby."
+        )
+        base_url = vlm_url.rstrip("/")
+        provider = os.environ.get("VLM_PROVIDER", "auto").strip().lower()
+        use_ollama = provider == "ollama" or (provider == "auto" and ("11434" in base_url or base_url.endswith("/api/chat")))
+
+        if use_ollama:
+            endpoint = base_url if base_url.endswith("/api/chat") else f"{base_url}/api/chat"
+            payload = {
+                "model": vlm_model or "qwen2.5vl:3b",
+                "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+                "stream": False,
+                "options": {"temperature": 0.2, "num_predict": 80},
+            }
+            headers = {"Content-Type": "application/json"}
+        else:
+            endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+            payload = {
+                "model": vlm_model or "gpt-4o-mini",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        ],
+                    }
+                ],
+                "max_tokens": 80,
+                "temperature": 0.2,
+            }
+            headers = {"Content-Type": "application/json"}
+            if vlm_key:
+                headers["Authorization"] = f"Bearer {vlm_key}"
+
         req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            txt = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            if use_ollama:
+                txt = str((data.get("message") or {}).get("content") or "").strip()
+            else:
+                txt = str((data.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
             return txt if txt else None
     except Exception:
         return None
@@ -182,6 +211,13 @@ def describe_scene(
         tags.append("calm")
         parts.append("s klidnou kamerou")
 
+    if _detect_outdoor_sky(bgr_mid, is_bw):
+        tags.append("outdoor_sky")
+        parts.insert(0, "Venkovní")
+    if brightness < 36:
+        tags.append("night_lowkey")
+    elif not is_bw and warmth >= 10.0 and brightness >= 65:
+        tags.append("golden_warm")
     if sharpness < 65:
         tags.append("soft_archival")
     if contrast > 55:
