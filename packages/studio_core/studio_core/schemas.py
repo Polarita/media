@@ -113,6 +113,36 @@ class RestoreParams(BaseModel):
     suffix: str = "-studio-restored"
 
 
+class MusicCue(BaseModel):
+    index: int
+    label: str
+    start_s: float = Field(ge=0.0)
+    end_s: float = Field(gt=0.0)
+    visual_summary: str = ""
+    mood: str = "nostalgic warm"
+    genre: str = "retro cinematic"
+    era: str = ""
+    instruments: list[str] = Field(default_factory=list)
+    key_signature: str = "C major"
+    bpm: int = Field(default=96, ge=50, le=180)
+    energy: float = Field(default=0.5, ge=0.0, le=1.0)
+    dialogue_density: float = Field(default=0.0, ge=0.0, le=1.0)
+    prompt: str = ""
+    negative_prompt: str = "vocals, singing, speech, harsh distortion"
+    preferred_track: Optional[str] = None
+    backend_used: Optional[str] = None
+
+
+class MusicCueSheet(BaseModel):
+    project_id: str
+    theme_summary: str = ""
+    global_key: str = "C major"
+    overall_style: str = ""
+    cues: list[MusicCue] = Field(default_factory=list)
+    generator: str = "scene_audio_supervisor_v1"
+    created_at: float = Field(default_factory=time.time)
+
+
 class DirectorScript(BaseModel):
     title: str
     year: str = ""
@@ -150,12 +180,16 @@ class RenderedAssets(BaseModel):
     restored_mp4: Optional[str] = None
     latest_otio: Optional[str] = None
     otio_version: int = 0
+    music_cue_sheet_json: Optional[str] = None
     score_audio: Optional[str] = None
     beats_json: Optional[str] = None
     foley_audio: Optional[str] = None
     narration_wav: Optional[str] = None
     mixed_audio: Optional[str] = None
     subtitles_srt: dict[str, str] = Field(default_factory=dict)
+    filmcraft_fcproj: Optional[str] = None
+    effectcraft_project: Optional[str] = None
+    soundcraft_project: Optional[str] = None
 
 
 class ProjectManifest(BaseModel):

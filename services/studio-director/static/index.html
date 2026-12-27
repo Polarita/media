@@ -122,17 +122,35 @@
         </div>
 
         <div class="card">
-          <h2>🎵 Hudba, Zvuk (EBU R128), Titulky &amp; Český komentář</h2>
-          <div style="display:grid; grid-template-columns:1fr 180px; gap:8px;">
+          <h2>🎵 Tematická hudba (Cue Sheet), Zvuk (EBU R128), Titulky &amp; Český komentář</h2>
+          <div style="display:grid; grid-template-columns:1fr 220px 150px; gap:8px;">
             <div><label>Český komentář (Piper TTS + Whisper STT)</label><input id="narText" placeholder="Vítejte u restaurovaného rodinného filmu…" /></div>
-            <div><label>Režim hudby</label><select id="musicMode"><option value="beat_cut">Střih CC hudby na takty</option><option value="compose">AI/Synth originální kompozice</option></select></div>
+            <div><label>Režim hudby</label><select id="musicMode"><option value="thematic" selected>Tematická hudba po kapitolách</option><option value="beat_cut">Střih CC hudby na takty</option><option value="compose">Jedna AI/Synth skladba</option></select></div>
+            <div><label>Backend skladatele</label><select id="musicBackend"><option value="auto" selected>Auto (ACE-Step→knihovna→synth)</option><option value="ace_step">Jen ACE-Step 1.5</option><option value="library">Jen CC knihovna</option><option value="synth">Jen synth</option></select></div>
           </div>
           <div class="row">
+            <button onclick="planMusic()">🔍 Navrhnout hudbu podle scén (Cue Sheet)</button>
+            <button class="sec" onclick="saveCueSheet()">💾 Uložit hudební scénář</button>
             <button class="sec" onclick="composeAudio()">🎼 Složit hudbu + Foley + Mix (-14 LUFS)</button>
-            <button class="sec" onclick="produceVoiceSubs()">🎙 Český komentář + Titulky (.srt) + Ducking</button>
+            <button class="sec" onclick="produceVoiceSubs()">🎙 Český komentář + Titulky (.srt)</button>
           </div>
+          <div id="cueSheetSummary" class="small" style="margin-top:8px"></div>
+          <div id="cueSheetList" style="display:grid; gap:8px; margin-top:8px;"></div>
           <div id="audioMeta" class="small" style="margin-top:8px"></div>
           <audio id="mixedAudio" controls style="width:100%;margin-top:8px;display:none"></audio>
+        </div>
+
+        <div class="card">
+          <h2>🛠 ArtCraft Pro Export (FilmCraft · EffectCraft · SoundCraft)</h2>
+          <div class="small">Převede projekt z KinoLab Studia do nativních otevřených projektů ArtCraft (<b>.fcproj</b>, <b>.ecproj</b>, <b>.scraft</b>) pro ruční doladění nebo Live MCP na <code>wendyho-pc</code>.</div>
+          <div class="row">
+            <button onclick="exportArtCraft()">🎬 Vyexportovat do ArtCraft (.fcproj / .ecproj / .scraft)</button>
+            <a id="dlFcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ FilmCraft (.fcproj)</a>
+            <a id="dlEcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ EffectCraft (.ecproj)</a>
+            <a id="dlScraft" href="#" style="color:var(--info);font-size:13px;display:none">⬇ SoundCraft (.scraft)</a>
+            <a id="dlCueJson" href="#" style="color:var(--info);font-size:13px;display:none">⬇ Cue Sheet (.json)</a>
+          </div>
+          <div id="artcraftMeta" class="small" style="margin-top:6px"></div>
         </div>
 
         <div id="proxyCard" class="card" style="display:none">
@@ -279,6 +297,21 @@ function openProject(p) {
   if (p.script && !document.getElementById('narText').value) {
     document.getElementById('narText').value = `Vítejte u restaurovaného rodinného filmu ${p.script.title}.`;
   }
+  const setDl = (id, kind, cond) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (cond) { el.href = `/api/projects/${p.project_id}/download/${kind}`; el.style.display = 'inline'; }
+    else { el.style.display = 'none'; }
+  };
+  setDl('dlFcproj', 'fcproj', !!p.assets?.filmcraft_fcproj);
+  setDl('dlEcproj', 'ecproj', !!p.assets?.effectcraft_project);
+  setDl('dlScraft', 'scraft', !!p.assets?.soundcraft_project);
+  setDl('dlCueJson', 'music_cue_sheet', !!p.assets?.music_cue_sheet_json);
+  if (p.assets?.music_cue_sheet_json) loadCueSheet(p.project_id);
+  else {
+    document.getElementById('cueSheetSummary').textContent = 'Hudební scénář ještě nebyl vygenerován.';
+    document.getElementById('cueSheetList').innerHTML = '';
+  }
   const sg = document.getElementById('scenesGrid');
   sg.innerHTML = '';
   for (const sc of (a?.scenes || [])) {
@@ -364,15 +397,92 @@ async function buildMaster() {
   } catch (e) { log('Chyba masteru: ' + e.message); }
 }
 
+let currentCueSheet = null;
+
+function renderCueSheet(cs) {
+  currentCueSheet = cs;
+  const sumEl = document.getElementById('cueSheetSummary');
+  const listEl = document.getElementById('cueSheetList');
+  if (!cs || !(cs.cues || []).length) { sumEl.textContent = 'Žádné hudební bloky.'; listEl.innerHTML = ''; return; }
+  sumEl.textContent = `Tónina: ${cs.global_key} · ${cs.theme_summary || ''}`;
+  listEl.innerHTML = '';
+  for (const c of cs.cues) {
+    const div = document.createElement('div');
+    div.style.cssText = 'background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;';
+    div.innerHTML = `
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px;">
+        <b>#${c.index+1} ${esc(c.label)} (${c.start_s.toFixed(1)}–${c.end_s.toFixed(1)} s)</b>
+        <span class="small">${esc(c.genre)} · ${c.bpm} BPM · E=${c.energy}${c.backend_used ? ' · <b>'+esc(c.backend_used)+'</b>' : ''}</span>
+      </div>
+      <div class="small" style="margin:4px 0">${esc(c.visual_summary)}</div>
+      <div style="display:grid;grid-template-columns:1fr 90px 90px;gap:6px;">
+        <input data-cue-prompt="${c.index}" value="${esc(c.prompt)}" />
+        <input data-cue-bpm="${c.index}" type="number" min="50" max="180" value="${c.bpm}" title="BPM" />
+        <input data-cue-energy="${c.index}" type="number" step="0.05" min="0" max="1" value="${c.energy}" title="Energie 0-1" />
+      </div>`;
+    listEl.appendChild(div);
+  }
+}
+
+async function loadCueSheet(pid) {
+  try {
+    const d = await api(`/api/projects/${pid}/music-cue-sheet`);
+    renderCueSheet(d.cue_sheet);
+  } catch (_) {}
+}
+
+async function planMusic() {
+  if (!currentProject) return;
+  try {
+    log('Analyzuji scény a sestavuji tematický music_cue_sheet.json…');
+    const res = await api(`/api/projects/${currentProject.project_id}/plan-music`, {method:'POST', body: JSON.stringify({})});
+    renderCueSheet(res.cue_sheet);
+    log(`Cue Sheet hotový: ${(res.cue_sheet?.cues || []).length} hudebních bloků.`);
+    openProject(res.project);
+  } catch (e) { log('Chyba Cue Sheetu: ' + e.message); alert(e.message); }
+}
+
+async function saveCueSheet() {
+  if (!currentProject || !currentCueSheet) return;
+  const cs = structuredClone(currentCueSheet);
+  for (const c of cs.cues) {
+    const pr = document.querySelector(`[data-cue-prompt="${c.index}"]`);
+    const bm = document.querySelector(`[data-cue-bpm="${c.index}"]`);
+    const en = document.querySelector(`[data-cue-energy="${c.index}"]`);
+    if (pr) c.prompt = pr.value;
+    if (bm) c.bpm = Number(bm.value) || c.bpm;
+    if (en) c.energy = Math.max(0, Math.min(1, Number(en.value)));
+  }
+  try {
+    const res = await api(`/api/projects/${currentProject.project_id}/music-cue-sheet`, {method:'PUT', body: JSON.stringify(cs)});
+    renderCueSheet(res.cue_sheet);
+    log('Hudební scénář uložen.');
+  } catch (e) { log('Chyba uložení Cue Sheetu: ' + e.message); alert(e.message); }
+}
+
 async function composeAudio() {
   if (!currentProject) return;
   try {
-    log('Skládám hudbu, generuji 8mm Foley a míchám EBU R128 (-14 LUFS)…');
     const mode = document.getElementById('musicMode').value;
-    const res = await api(`/api/projects/${currentProject.project_id}/compose-audio`, {method:'POST', body: JSON.stringify({mode, target_duration_s: 43.5})});
+    const backend = document.getElementById('musicBackend').value;
+    log(`Skládám hudbu (${mode}/${backend}), Foley a mix EBU R128 (-14 LUFS)…`);
+    const res = await api(`/api/projects/${currentProject.project_id}/compose-audio`, {method:'POST', body: JSON.stringify({mode, backend, target_duration_s: 43.5})});
     log(`Audio hotové: BPM=${res.beats?.bpm}, LUFS=${res.mix?.loudness_lufs}`);
     openProject(res.project);
   } catch (e) { log('Chyba audia: ' + e.message); alert(e.message); }
+}
+
+async function exportArtCraft() {
+  if (!currentProject) return;
+  try {
+    log('Exportuji projekty do ArtCraft (FilmCraft / EffectCraft / SoundCraft)…');
+    const res = await api(`/api/projects/${currentProject.project_id}/export-artcraft`, {method:'POST'});
+    const ok = Object.keys(res.results || {});
+    const err = Object.keys(res.errors || {});
+    document.getElementById('artcraftMeta').textContent = `OK: ${ok.join(', ') || 'nic'}${err.length ? ' · Chyby: '+err.map(k=>k+': '+res.errors[k]).join(' | ') : ''}`;
+    log(`ArtCraft export dokončen (OK: ${ok.join(', ')}).`);
+    openProject(res.project);
+  } catch (e) { log('Chyba ArtCraft exportu: ' + e.message); alert(e.message); }
 }
 
 async function produceVoiceSubs() {

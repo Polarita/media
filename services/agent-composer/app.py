@@ -1,4 +1,4 @@
-"""KinoLab Studio 2027 — agent-composer (librosa beat-sync, beat-accurate cuts, ACE-Step 1.5 hook & synth composer)."""
+"""KinoLab Studio 2027 — agent-composer (Music Supervisor, MusicCueSheet, ACE-Step 1.5, librosa beat-sync & modular MusicBackend)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,18 +17,26 @@ import numpy as np
 import soundfile as sf
 from fastapi import FastAPI
 
+from music_supervisor import build_cue_sheet
 from studio_core.mcp_server import MCPRegistry
+from studio_core.schemas import MusicCue, MusicCueSheet, validate_project_id
 
 ALLOWED_ROOTS = [
     Path("/studio/projects").resolve(),
     Path("/models/music").resolve(),
     Path("/media/Videa-nestrihana").resolve(),
 ]
+PROJECTS_DIR = Path("/studio/projects")
 MUSIC_DIR = Path("/models/music")
 ACE_STEP_URL = os.environ.get("ACE_STEP_URL", "").strip().rstrip("/")
+ACE_STEP_TOKEN_FILE = os.environ.get("ACE_STEP_TOKEN_FILE", "").strip()
+PROFILE_CACHE_PATH = Path("/tmp/music_library_profiles.json")
+
+_profile_lock = threading.Lock()
+_profile_cache: dict[str, dict[str, Any]] = {}
 
 app = FastAPI(title="KinoLab Studio — agent-composer")
-mcp = MCPRegistry(server_name="kinolab-composer", version="0.1.0")
+mcp = MCPRegistry(server_name="kinolab-composer", version="0.2.0")
 
 
 def _safe_path(raw: str) -> Path:
@@ -37,17 +47,107 @@ def _safe_path(raw: str) -> Path:
     raise ValueError(f"Cesta neni povolena: {raw}")
 
 
+def _read_ace_token() -> str:
+    if not ACE_STEP_TOKEN_FILE:
+        return ""
+    p = Path(ACE_STEP_TOKEN_FILE)
+    if p.is_file():
+        return p.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _check_ace_step_health(timeout_s: float = 1.5) -> dict[str, Any]:
+    if not ACE_STEP_URL:
+        return {"configured": False, "online": False}
+    headers = {}
+    tok = _read_ace_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout_s, connect=timeout_s)) as c:
+            r = c.get(f"{ACE_STEP_URL}/health", headers=headers)
+            if r.status_code == 200:
+                return {"configured": True, "online": True, "status": r.json()}
+            return {"configured": True, "online": False, "http_status": r.status_code}
+    except Exception as exc:
+        return {"configured": True, "online": False, "error": type(exc).__name__}
+
+
+def _profile_track(mp3_path: Path) -> dict[str, Any]:
+    key = f"{mp3_path.name}:{mp3_path.stat().st_size}:{int(mp3_path.stat().st_mtime)}"
+    with _profile_lock:
+        if not _profile_cache and PROFILE_CACHE_PATH.is_file():
+            try:
+                _profile_cache.update(json.loads(PROFILE_CACHE_PATH.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        if key in _profile_cache:
+            return _profile_cache[key]
+
+    y, sr = librosa.load(str(mp3_path), sr=22050, mono=True, duration=60.0)
+    full_dur = float(librosa.get_duration(path=str(mp3_path)))
+    tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+    bpm = round(float(np.atleast_1d(tempo)[0]), 1)
+    rms = float(np.sqrt(np.mean(y * y) + 1e-12))
+    centroid = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr)))
+    energy = round(max(0.1, min(1.0, rms * 3.8)), 2)
+
+    tags: list[str] = []
+    nl = mp3_path.stem.lower()
+    if "funk" in nl:
+        tags.extend(["funk", "groove", "playful", "party"])
+    if "retro" in nl:
+        tags.extend(["retro", "warm", "nostalgic"])
+    if "clean" in nl or centroid < 2100:
+        tags.append("mellow")
+    if centroid >= 2200 or energy >= 0.6:
+        tags.append("bright")
+
+    prof = {
+        "name": mp3_path.name,
+        "path": str(mp3_path),
+        "size_bytes": mp3_path.stat().st_size,
+        "duration_s": round(full_dur, 2),
+        "bpm": bpm,
+        "energy": energy,
+        "brightness_hz": round(centroid, 1),
+        "mood_tags": sorted(set(tags)),
+    }
+    with _profile_lock:
+        _profile_cache[key] = prof
+        try:
+            PROFILE_CACHE_PATH.write_text(json.dumps(_profile_cache, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return prof
+
+
+def _get_library_profiles() -> list[dict[str, Any]]:
+    tracks: list[dict[str, Any]] = []
+    if MUSIC_DIR.is_dir():
+        for ext in ("*.mp3", "*.wav", "*.flac", "*.m4a"):
+            for fp in sorted(MUSIC_DIR.glob(ext)):
+                try:
+                    tracks.append(_profile_track(fp))
+                except Exception:
+                    tracks.append({"name": fp.name, "path": str(fp), "size_bytes": fp.stat().st_size, "bpm": 100.0, "energy": 0.5, "mood_tags": []})
+    return tracks
+
+
 @mcp.register(
     name="list_music_library",
-    description="Vraci dostupne CC skladby v knihovne studia a stav volitelneho ACE-Step 1.5 serveru.",
+    description="Vraci dostupne skladby v knihovne studia vcetne analyzovaneho BPM/energie/tagu a stav ACE-Step 1.5 serveru.",
     input_schema={"type": "object", "properties": {}},
 )
 def tool_list_music_library() -> dict[str, Any]:
-    tracks = []
-    if MUSIC_DIR.is_dir():
-        for mp3 in sorted(MUSIC_DIR.glob("*.mp3")):
-            tracks.append({"name": mp3.name, "path": str(mp3), "size_bytes": mp3.stat().st_size})
-    return {"tracks": tracks, "ace_step_configured": bool(ACE_STEP_URL)}
+    tracks = _get_library_profiles()
+    ace = _check_ace_step_health(timeout_s=1.2)
+    return {
+        "tracks": tracks,
+        "ace_step_configured": ace["configured"],
+        "ace_step_online": ace["online"],
+        "ace_step": ace,
+    }
 
 
 @mcp.register(
@@ -88,6 +188,366 @@ def tool_analyze_beats(audio_path: str, out_json_path: Optional[str] = None) -> 
 
 
 @mcp.register(
+    name="build_music_cue_sheet",
+    description="Analyzuje sceny, prepis reci a kontext filmu a vytvori tematicky hudebni scenar music_cue_sheet.json po kapitolach.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "out_json_path": {"type": "string"},
+            "visual_notes": {"type": "object", "additionalProperties": {"type": "string"}},
+        },
+        "required": ["project_id"],
+    },
+)
+def tool_build_music_cue_sheet(
+    project_id: str,
+    out_json_path: Optional[str] = None,
+    visual_notes: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
+    pid = validate_project_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    proj_file = pdir / "project.json"
+    scenes_file = pdir / "scenes.json"
+    if not proj_file.is_file():
+        raise FileNotFoundError(f"project.json nenalezen: {proj_file}")
+    proj_data = json.loads(proj_file.read_text(encoding="utf-8"))
+    analysis_data = json.loads(scenes_file.read_text(encoding="utf-8")) if scenes_file.is_file() else (proj_data.get("analysis") or {})
+    script_data = proj_data.get("script") or {"title": proj_data.get("name", pid)}
+    srt_path = pdir / "subtitles" / "cs.srt"
+    srt_text = srt_path.read_text(encoding="utf-8", errors="replace") if srt_path.is_file() else ""
+    lib_profiles = _get_library_profiles()
+
+    sheet = build_cue_sheet(
+        project_id=pid,
+        analysis_dict=analysis_data,
+        script_dict=script_data,
+        transcript_srt_text=srt_text,
+        visual_notes=visual_notes,
+        library_profiles=lib_profiles,
+    )
+    dst = _safe_path(out_json_path) if out_json_path else (pdir / "audio" / "music_cue_sheet.json")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(sheet.model_dump_json(indent=2), encoding="utf-8")
+    return {"cue_sheet_path": str(dst), "cue_sheet": sheet.model_dump()}
+
+
+def _load_audio_48k_stereo(src: Path, start_s: float = 0.0, max_s: Optional[float] = None) -> np.ndarray:
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        wav = Path(td) / "seg.wav"
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        if start_s > 0:
+            cmd += ["-ss", f"{start_s:.3f}"]
+        cmd += ["-i", str(src)]
+        if max_s is not None and max_s > 0:
+            cmd += ["-t", f"{max_s:.3f}"]
+        cmd += ["-ar", "48000", "-ac", "2", str(wav)]
+        subprocess.run(cmd, check=True)
+        y, _ = sf.read(str(wav), always_2d=True, dtype="float32")
+        return y
+
+
+def _fit_and_shape_audio(y: np.ndarray, target_n: int, energy: float, dialogue_density: float, sr: int = 48000) -> np.ndarray:
+    out = np.zeros((target_n, 2), dtype=np.float32)
+    if len(y) == 0:
+        return out
+    if len(y) >= target_n:
+        out[:] = y[:target_n]
+    else:
+        xfade_n = min(int(sr * 1.2), max(1, len(y) // 4))
+        pos = 0
+        seg = y.astype(np.float32)
+        while pos < target_n:
+            remain = target_n - pos
+            if pos == 0:
+                take = min(len(seg), remain)
+                out[:take] = seg[:take]
+                pos += take
+            else:
+                ov = min(xfade_n, pos, len(seg))
+                ang = np.linspace(0.0, np.pi * 0.5, ov, dtype=np.float32)[:, None]
+                out[pos - ov:pos] = out[pos - ov:pos] * np.cos(ang) + seg[:ov] * np.sin(ang)
+                take = min(len(seg) - ov, remain)
+                if take > 0:
+                    out[pos:pos + take] = seg[ov:ov + take]
+                    pos += take
+                else:
+                    break
+
+    # Apply subtle thematic EQ via ffmpeg when dialogue-heavy or intimate low-energy
+    af_filters: list[str] = []
+    if energy < 0.45:
+        af_filters.append("lowpass=f=5200")
+    if dialogue_density >= 0.25:
+        af_filters.append("equalizer=f=2100:t=q:w=1.1:g=-5")
+    gain = 0.65 + 0.50 * max(0.0, min(1.0, energy))
+    af_filters.append(f"volume={gain:.3f}")
+    if af_filters:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            pin = Path(td) / "in.wav"
+            pout = Path(td) / "out.wav"
+            sf.write(str(pin), out, sr, subtype="PCM_16")
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(pin), "-af", ",".join(af_filters), "-ar", str(sr), "-ac", "2", str(pout)],
+                check=True,
+            )
+            shaped, _ = sf.read(str(pout), always_2d=True, dtype="float32")
+            if len(shaped) >= target_n:
+                out = shaped[:target_n]
+            else:
+                out = np.zeros((target_n, 2), dtype=np.float32)
+                out[:len(shaped)] = shaped
+    return out
+
+
+def _synth_cue_audio(duration_s: float, cue: MusicCue, sr: int = 48000) -> np.ndarray:
+    """Expressive multi-cue procedural fallback (Rhodes intimate ballad vs. 90s retro funk groove)."""
+    n = int(round(duration_s * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    beat_s = 60.0 / max(60, min(160, cue.bpm))
+    bar_s = beat_s * 4.0
+    g_blob = f"{cue.genre} {cue.mood}".lower()
+    is_funk = any(k in g_blob for k in ("funk", "groove", "party", "playful"))
+
+    if "F major" in cue.key_signature:
+        chords = [
+            [174.61, 220.00, 261.63, 329.63],  # Fmaj7
+            [220.00, 261.63, 329.63, 392.00],  # Am7
+            [146.83, 174.61, 220.00, 261.63],  # Dm7
+            [130.81, 196.00, 246.94, 329.63],  # Cmaj7
+        ]
+    elif "G major" in cue.key_signature:
+        chords = [
+            [196.00, 246.94, 293.66, 369.99],
+            [164.81, 196.00, 246.94, 293.66],
+            [130.81, 164.81, 196.00, 246.94],
+            [146.83, 220.00, 261.63, 329.63],
+        ]
+    else:
+        chords = [
+            [130.81, 164.81, 196.00, 246.94],
+            [196.00, 246.94, 293.66, 392.00],
+            [164.81, 196.00, 246.94, 329.63],
+            [174.61, 220.00, 261.63, 329.63],
+        ]
+
+    left = np.zeros(n, dtype=np.float64)
+    right = np.zeros(n, dtype=np.float64)
+    bar_idx = np.floor(t / bar_s).astype(np.int64) % len(chords)
+    bar_phase = (t % bar_s) / bar_s
+
+    if is_funk:
+        # Bouncy Rhodes stabs + syncopated bassline + gentle shaker pulse
+        stab_env = np.exp(-5.5 * ((t % (beat_s * 0.75)) / (beat_s * 0.75)))
+        for ci, freqs in enumerate(chords):
+            mask = (bar_idx == ci).astype(np.float64)
+            for fi, f in enumerate(freqs):
+                det = 1.0 + (0.003 if fi % 2 == 0 else -0.003)
+                voice_l = np.sin(2 * np.pi * f * t) + 0.35 * np.sin(2 * np.pi * 2 * f * t)
+                voice_r = np.sin(2 * np.pi * f * det * t + 0.25) + 0.35 * np.sin(2 * np.pi * 2 * f * det * t)
+                left += mask * stab_env * voice_l * (0.065 + 0.04 * cue.energy)
+                right += mask * stab_env * voice_r * (0.065 + 0.04 * cue.energy)
+            bf = freqs[0] * 0.5
+            bass_env = np.exp(-4.0 * ((t % (beat_s * 0.5)) / (beat_s * 0.5)))
+            bass = (np.sin(2 * np.pi * bf * t) + 0.25 * np.sin(2 * np.pi * 2 * bf * t)) * mask * bass_env * 0.20
+            left += bass
+            right += bass
+        # Light hi-hat/shaker feel
+        rng = np.random.default_rng(42 + cue.index)
+        noise = rng.normal(0.0, 1.0, n)
+        hat_env = np.exp(-18.0 * ((t % (beat_s * 0.5)) / (beat_s * 0.5))) * 0.025 * cue.energy
+        left += noise * hat_env
+        right += noise * hat_env
+    else:
+        # Warm nostalgic Rhodes pad + gentle arpeggio
+        chord_env = np.sin(np.pi * np.clip(bar_phase, 0.0, 1.0)) ** 0.38
+        for ci, freqs in enumerate(chords):
+            mask = (bar_idx == ci).astype(np.float64)
+            for fi, f in enumerate(freqs):
+                det = 1.0 + (0.0022 if fi % 2 == 0 else -0.0022)
+                pad_l = np.sin(2 * np.pi * f * t) + 0.22 * np.sin(2 * np.pi * 2 * f * t)
+                pad_r = np.sin(2 * np.pi * f * det * t + 0.3) + 0.22 * np.sin(2 * np.pi * 2 * f * det * t)
+                left += mask * chord_env * pad_l * 0.085
+                right += mask * chord_env * pad_r * 0.085
+            bf = freqs[0] * 0.5
+            bass_env = np.exp(-2.0 * (t % (beat_s * 2.0))) * 0.65 + 0.35
+            bass = np.sin(2 * np.pi * bf * t) * mask * bass_env * 0.13
+            left += bass
+            right += bass
+            arp_step = np.floor((t % bar_s) / (beat_s * 0.5)).astype(np.int64)
+            arp_env = np.exp(-5.5 * ((t % (beat_s * 0.5)) / (beat_s * 0.5)))
+            for s_idx in range(8):
+                sm = mask * (arp_step == s_idx)
+                af = freqs[s_idx % len(freqs)] * 2.0
+                tone = np.sin(2 * np.pi * af * t) * arp_env * (0.045 if cue.dialogue_density > 0.2 else 0.06) * sm
+                left += tone * (0.72 if s_idx % 2 == 0 else 0.32)
+                right += tone * (0.32 if s_idx % 2 == 0 else 0.72)
+
+    if cue.dialogue_density >= 0.25:
+        left *= 0.72
+        right *= 0.72
+    stereo = np.stack([np.tanh(left * 1.35) * 0.72, np.tanh(right * 1.35) * 0.72], axis=-1).astype(np.float32)
+    return stereo
+
+
+def _try_ace_step(cue: MusicCue, dur: float) -> Optional[np.ndarray]:
+    if not ACE_STEP_URL:
+        return None
+    headers = {"Content-Type": "application/json"}
+    tok = _read_ace_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    payload = {
+        "prompt": cue.prompt,
+        "negative_prompt": cue.negative_prompt,
+        "duration_s": round(max(4.0, min(180.0, dur)), 2),
+        "bpm": int(cue.bpm),
+        "key": cue.key_signature,
+        "instrumental": True,
+        "seed": None,
+    }
+    try:
+        with httpx.Client(timeout=httpx.Timeout(240.0, connect=2.5)) as c:
+            r = c.post(f"{ACE_STEP_URL}/generate", headers=headers, json=payload)
+            if r.status_code == 200 and len(r.content) > 10000:
+                with tempfile.TemporaryDirectory(dir="/tmp") as td:
+                    raw = Path(td) / "ace.wav"
+                    raw.write_bytes(r.content)
+                    return _load_audio_48k_stereo(raw)
+    except Exception:
+        return None
+    return None
+
+
+@mcp.register(
+    name="compose_thematic_score",
+    description="Slozi tematicky vicekapitolovy soundtrack podle music_cue_sheet.json (backend: auto | ace_step | library | synth) s equal-power crossfades.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "cue_sheet_path": {"type": "string"},
+            "out_path": {"type": "string"},
+            "backend": {"type": "string", "default": "auto"},
+            "target_duration_s": {"type": "number"},
+        },
+        "required": ["project_id", "cue_sheet_path", "out_path"],
+    },
+)
+def tool_compose_thematic_score(
+    project_id: str,
+    cue_sheet_path: str,
+    out_path: str,
+    backend: str = "auto",
+    target_duration_s: Optional[float] = None,
+) -> dict[str, Any]:
+    validate_project_id(project_id)
+    cs_path = _safe_path(cue_sheet_path)
+    dst = _safe_path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sheet = MusicCueSheet.model_validate_json(cs_path.read_text(encoding="utf-8"))
+    if not sheet.cues:
+        raise ValueError("MusicCueSheet neobsahuje zadne cues.")
+
+    sr = 48000
+    orig_total = max(c.end_s for c in sheet.cues)
+    total_dur = float(target_duration_s) if (target_duration_s and target_duration_s > 2.0) else orig_total
+    scale = total_dur / max(0.5, orig_total)
+
+    lib_profiles = _get_library_profiles()
+    lib_by_name = {t["name"]: Path(t["path"]) for t in lib_profiles if t.get("path")}
+    ace_online = _check_ace_step_health(timeout_s=1.2).get("online", False) if backend in ("auto", "ace_step") else False
+
+    segments: list[np.ndarray] = []
+    used_backends: list[dict[str, Any]] = []
+    xfade_s = 1.5
+    xfade_n = int(sr * xfade_s)
+
+    for idx, cue in enumerate(sheet.cues):
+        raw_dur = max(1.0, (cue.end_s - cue.start_s) * scale)
+        # Add crossfade overlap on interior segments so final duration matches target
+        seg_dur = raw_dur + (xfade_s if idx < len(sheet.cues) - 1 and raw_dur > 3.5 else 0.0)
+        seg_n = int(round(seg_dur * sr))
+        seg_audio: Optional[np.ndarray] = None
+        used = "synth"
+
+        if backend in ("auto", "ace_step") and ace_online:
+            ace_raw = _try_ace_step(cue, seg_dur)
+            if ace_raw is not None:
+                seg_audio = _fit_and_shape_audio(ace_raw, seg_n, cue.energy, cue.dialogue_density, sr=sr)
+                used = "ace_step_1_5"
+
+        if seg_audio is None and backend in ("auto", "library") and lib_by_name:
+            tname = cue.preferred_track if (cue.preferred_track in lib_by_name) else next(iter(lib_by_name.keys()))
+            src_fp = lib_by_name[tname]
+            # Use a distinct musical section offset per cue so repeated uses feel fresh
+            offset = (idx * 23.0) % 75.0
+            try:
+                loaded = _load_audio_48k_stereo(src_fp, start_s=offset, max_s=min(seg_dur + 4.0, 240.0))
+                if len(loaded) < sr:
+                    loaded = _load_audio_48k_stereo(src_fp, start_s=0.0, max_s=min(seg_dur + 4.0, 240.0))
+                seg_audio = _fit_and_shape_audio(loaded, seg_n, cue.energy, cue.dialogue_density, sr=sr)
+                used = f"library:{tname}"
+            except Exception:
+                seg_audio = None
+
+        if seg_audio is None:
+            seg_audio = _synth_cue_audio(seg_dur, cue, sr=sr)
+            used = "synth_thematic"
+
+        cue.backend_used = used
+        segments.append(seg_audio)
+        used_backends.append({"index": cue.index, "label": cue.label, "bpm": cue.bpm, "energy": cue.energy, "backend": used})
+
+    # Stitch segments with equal-power crossfades
+    target_total_n = int(round(total_dur * sr))
+    mix = np.zeros((target_total_n + xfade_n * 2, 2), dtype=np.float32)
+    pos = 0
+    for idx, seg in enumerate(segments):
+        if idx == 0:
+            end_p = min(len(mix), len(seg))
+            mix[:end_p] = seg[:end_p]
+            pos = end_p
+        else:
+            ov = min(xfade_n, pos, len(seg))
+            if ov > 0:
+                ang = np.linspace(0.0, np.pi * 0.5, ov, dtype=np.float32)[:, None]
+                mix[pos - ov:pos] = mix[pos - ov:pos] * np.cos(ang) + seg[:ov] * np.sin(ang)
+                tail = seg[ov:]
+            else:
+                tail = seg
+            end_p = min(len(mix), pos + len(tail))
+            take = end_p - pos
+            if take > 0:
+                mix[pos:pos + take] = tail[:take]
+                pos += take
+
+    out = mix[:target_total_n].copy()
+    fi_n = min(len(out) // 5, int(sr * 1.2))
+    fo_n = min(len(out) // 4, int(sr * 2.2))
+    if fi_n > 0:
+        out[:fi_n] *= np.linspace(0.0, 1.0, fi_n, dtype=np.float32)[:, None]
+    if fo_n > 0:
+        out[-fo_n:] *= np.linspace(1.0, 0.0, fo_n, dtype=np.float32)[:, None]
+
+    # Soft peak safety limit
+    peak = float(np.max(np.abs(out)) + 1e-9)
+    if peak > 0.95:
+        out *= 0.95 / peak
+    sf.write(str(dst), out, sr, subtype="PCM_16")
+
+    # Persist updated backend_used metadata
+    cs_path.write_text(sheet.model_dump_json(indent=2), encoding="utf-8")
+    return {
+        "output_path": str(dst),
+        "duration_s": round(len(out) / sr, 3),
+        "cues": used_backends,
+        "cue_sheet_path": str(cs_path),
+        "ace_step_online": ace_online,
+    }
+
+
+@mcp.register(
     name="cut_score_to_duration",
     description="Strihne a plynule nasmyckuje skladbu presne na cilovou delku filmu podle taktu (downbeats).",
     input_schema={
@@ -113,127 +573,21 @@ def tool_cut_score_to_duration(
     dst = _safe_path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     dur = max(1.0, float(target_duration_s))
-    fi = min(fade_in_s, dur * 0.2)
-    fo = min(fade_out_s, dur * 0.25)
-
-    with tempfile.TemporaryDirectory(dir="/tmp") as td:
-        wav_in = Path(td) / "in.wav"
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-ar", "48000", "-ac", "2", str(wav_in)],
-            check=True,
-        )
-        y, sr = sf.read(str(wav_in), always_2d=True)
-        target_n = int(round(dur * sr))
-        xfade_n = min(int(sr * 1.2), len(y) // 4)
-
-        # Beat-aligned loop tile if source is shorter than target
-        out = np.zeros((target_n, 2), dtype=np.float32)
-        if len(y) >= target_n:
-            out[:] = y[:target_n]
-        else:
-            pos = 0
-            seg = y.astype(np.float32)
-            while pos < target_n:
-                remain = target_n - pos
-                if pos == 0:
-                    take = min(len(seg), remain)
-                    out[:take] = seg[:take]
-                    pos += take
-                else:
-                    # Crossfade tail of out with head of seg
-                    ov = min(xfade_n, pos, len(seg))
-                    fade_out_curve = np.linspace(1.0, 0.0, ov, dtype=np.float32)[:, None]
-                    fade_in_curve = 1.0 - fade_out_curve
-                    out[pos - ov:pos] = out[pos - ov:pos] * fade_out_curve + seg[:ov] * fade_in_curve
-                    take = min(len(seg) - ov, remain)
-                    if take > 0:
-                        out[pos:pos + take] = seg[ov:ov + take]
-                        pos += take
-                    else:
-                        break
-
-        # Apply smooth fade in/out
-        fi_n = int(round(fi * sr))
-        fo_n = int(round(fo * sr))
-        if fi_n > 0:
-            out[:fi_n] *= np.linspace(0.0, 1.0, fi_n, dtype=np.float32)[:, None]
-        if fo_n > 0:
-            out[-fo_n:] *= np.linspace(1.0, 0.0, fo_n, dtype=np.float32)[:, None]
-        sf.write(str(dst), out, sr, subtype="PCM_16")
-
-    return {"output_path": str(dst), "duration_s": round(dur, 3), "source": str(src), "mode": "beat_cut"}
-
-
-def _synth_polyphonic_score(duration_s: float, mood: str, bpm: int, sr: int = 48000) -> np.ndarray:
-    """Warm procedural retro-cinema synth underscore (pad chords + bass + subtle arpeggio)."""
-    n = int(round(duration_s * sr))
-    t = np.arange(n, dtype=np.float64) / sr
-    beat_s = 60.0 / max(60, min(160, bpm))
-    bar_s = beat_s * 4.0
-
-    # Nostalgic major-7 / minor progression (Fmaj7 - Am7 - Dm7 - Cmaj7)
-    if "warm" in mood.lower() or "retro" in mood.lower() or "nostalg" in mood.lower():
-        chords = [
-            [174.61, 220.00, 261.63, 329.63],  # Fmaj7
-            [220.00, 261.63, 329.63, 392.00],  # Am7
-            [146.83, 174.61, 220.00, 261.63],  # Dm7
-            [130.81, 196.00, 246.94, 329.63],  # Cmaj7
-        ]
-    else:
-        chords = [
-            [130.81, 164.81, 196.00, 246.94],  # Cmaj7
-            [196.00, 246.94, 293.66, 392.00],  # G
-            [164.81, 196.00, 246.94, 329.63],  # Em7
-            [174.61, 220.00, 261.63, 329.63],  # Fmaj7
-        ]
-
-    left = np.zeros(n, dtype=np.float64)
-    right = np.zeros(n, dtype=np.float64)
-
-    bar_idx = np.floor(t / bar_s).astype(np.int64) % len(chords)
-    bar_phase = (t % bar_s) / bar_s
-    chord_env = np.sin(np.pi * np.clip(bar_phase, 0.0, 1.0)) ** 0.35
-
-    for ci, freqs in enumerate(chords):
-        mask = (bar_idx == ci).astype(np.float64)
-        for fi, f in enumerate(freqs):
-            detune = 1.0 + (0.0025 if fi % 2 == 0 else -0.0025)
-            pad_l = np.sin(2 * np.pi * f * t) + 0.25 * np.sin(2 * np.pi * 2 * f * t)
-            pad_r = np.sin(2 * np.pi * f * detune * t + 0.3) + 0.25 * np.sin(2 * np.pi * 2 * f * detune * t)
-            left += mask * chord_env * pad_l * 0.08
-            right += mask * chord_env * pad_r * 0.08
-        # Warm bass
-        bf = freqs[0] * 0.5
-        bass_env = np.exp(-2.2 * (t % (beat_s * 2))) * 0.7 + 0.3
-        bass = np.sin(2 * np.pi * bf * t) * mask * bass_env * 0.14
-        left += bass
-        right += bass
-        # Gentle rhythmic pulse (arpeggio)
-        arp_step = np.floor((t % bar_s) / (beat_s * 0.5)).astype(np.int64)
-        arp_env = np.exp(-6.0 * ((t % (beat_s * 0.5)) / (beat_s * 0.5)))
-        for s_idx in range(8):
-            sm = mask * (arp_step == s_idx)
-            af = freqs[s_idx % len(freqs)] * 2.0
-            tone = np.sin(2 * np.pi * af * t) * arp_env * 0.055 * sm
-            left += tone * (0.7 if s_idx % 2 == 0 else 0.35)
-            right += tone * (0.35 if s_idx % 2 == 0 else 0.7)
-
-    # Fade in / out + soft tanh warmth
-    fi_n = min(n // 4, int(sr * 1.2))
-    fo_n = min(n // 3, int(sr * 2.5))
-    env = np.ones(n, dtype=np.float64)
+    y = _load_audio_48k_stereo(src)
+    out = _fit_and_shape_audio(y, int(round(dur * 48000)), energy=0.65, dialogue_density=0.0, sr=48000)
+    fi_n = int(round(min(fade_in_s, dur * 0.2) * 48000))
+    fo_n = int(round(min(fade_out_s, dur * 0.25) * 48000))
     if fi_n > 0:
-        env[:fi_n] *= np.linspace(0.0, 1.0, fi_n)
+        out[:fi_n] *= np.linspace(0.0, 1.0, fi_n, dtype=np.float32)[:, None]
     if fo_n > 0:
-        env[-fo_n:] *= np.linspace(1.0, 0.0, fo_n)
-
-    stereo = np.stack([np.tanh(left * env * 1.4) * 0.75, np.tanh(right * env * 1.4) * 0.75], axis=-1).astype(np.float32)
-    return stereo
+        out[-fo_n:] *= np.linspace(1.0, 0.0, fo_n, dtype=np.float32)[:, None]
+    sf.write(str(dst), out, 48000, subtype="PCM_16")
+    return {"output_path": str(dst), "duration_s": round(dur, 3), "source": str(src), "mode": "beat_cut"}
 
 
 @mcp.register(
     name="compose_score",
-    description="Slozi originalni hudebni podklad presne na delku filmu (ACE-Step 1.5 pokud je nastaven, jinak lokalni polyfonni synth).",
+    description="Slozi originalni hudebni podklad presne na delku filmu (ACE-Step 1.5 pokud je online, jinak expresivni lokalni synth).",
     input_schema={
         "type": "object",
         "properties": {
@@ -250,21 +604,21 @@ def tool_compose_score(project_id: str, target_duration_s: float, out_path: str,
     dst = _safe_path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     dur = max(2.0, float(target_duration_s))
-
-    # Optional ACE-Step 1.5 remote backend (e.g. wendyho-pc GTX 1060)
-    if ACE_STEP_URL:
-        try:
-            with httpx.Client(timeout=240.0) as c:
-                r = c.post(f"{ACE_STEP_URL}/generate", json={"prompt": mood, "duration_s": dur, "bpm": bpm})
-                if r.status_code == 200 and len(r.content) > 10000:
-                    dst.write_bytes(r.content)
-                    return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": "ace_step_1_5", "mood": mood, "bpm": bpm}
-        except Exception:
-            pass
-
-    audio = _synth_polyphonic_score(dur, mood, bpm, sr=48000)
+    cue = MusicCue(index=0, label="main", start_s=0.0, end_s=dur, mood=mood, genre=mood, bpm=bpm, energy=0.55, prompt=f"Instrumental {mood}, {bpm} BPM, no vocals")
+    ace_raw = _try_ace_step(cue, dur)
+    if ace_raw is not None:
+        audio = _fit_and_shape_audio(ace_raw, int(round(dur * 48000)), energy=0.65, dialogue_density=0.0, sr=48000)
+        sf.write(str(dst), audio, 48000, subtype="PCM_16")
+        return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": "ace_step_1_5", "mood": mood, "bpm": bpm}
+    audio = _synth_cue_audio(dur, cue, sr=48000)
+    fi_n = min(len(audio) // 4, int(48000 * 1.0))
+    fo_n = min(len(audio) // 3, int(48000 * 2.0))
+    if fi_n > 0:
+        audio[:fi_n] *= np.linspace(0.0, 1.0, fi_n, dtype=np.float32)[:, None]
+    if fo_n > 0:
+        audio[-fo_n:] *= np.linspace(1.0, 0.0, fo_n, dtype=np.float32)[:, None]
     sf.write(str(dst), audio, 48000, subtype="PCM_16")
-    return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": "local_polyphonic_synth", "mood": mood, "bpm": bpm}
+    return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": "synth_thematic", "mood": mood, "bpm": bpm}
 
 
 app.include_router(mcp.router())
@@ -272,4 +626,12 @@ app.include_router(mcp.router())
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "kinolab-composer", "tools": list(mcp.tools.keys()), "ace_step_remote": bool(ACE_STEP_URL)}
+    ace = _check_ace_step_health(timeout_s=0.8)
+    return {
+        "status": "ok",
+        "service": "kinolab-composer",
+        "version": "0.2.0",
+        "tools": list(mcp.tools.keys()),
+        "ace_step_configured": ace["configured"],
+        "ace_step_online": ace["online"],
+    }

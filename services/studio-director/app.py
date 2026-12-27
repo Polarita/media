@@ -18,6 +18,7 @@ from studio_core.mcp_client import MCPClient, MCPClientError
 from studio_core.otio_builder import build_otio_timeline
 from studio_core.schemas import (
     DirectorScript,
+    MusicCueSheet,
     ProjectManifest,
     VideoAnalysis,
     validate_project_id,
@@ -39,6 +40,9 @@ MCP_AGENTS = {
     "sound": MCPClient(os.environ.get("SOUND_URL", "http://kinolab-sound:8000"), timeout=240.0),
     "translator": MCPClient(os.environ.get("TRANSLATOR_URL", "http://kinolab-translator:8000"), timeout=300.0),
     "master": MCPClient(os.environ.get("MASTER_URL", "http://kinolab-master:8000"), timeout=300.0),
+    "filmcraft": MCPClient(os.environ.get("FILMCRAFT_URL", "http://kinolab-filmcraft:8000"), timeout=180.0),
+    "soundcraft": MCPClient(os.environ.get("SOUNDCRAFT_URL", "http://kinolab-soundcraft:8000"), timeout=180.0),
+    "effectcraft": MCPClient(os.environ.get("EFFECTCRAFT_URL", "http://kinolab-effectcraft:8000"), timeout=180.0),
 }
 
 app = FastAPI(title="KinoLab Studio 2027 — AI Film Director")
@@ -413,8 +417,52 @@ def api_download_otio(pid: str) -> FileResponse:
     return FileResponse(proj.assets.latest_otio, filename=f"{pid}.otio", media_type="application/json")
 
 
+class PlanMusicReq(BaseModel):
+    visual_notes: dict[str, str] = {}
+
+
+@app.post("/api/projects/{pid}/plan-music")
+def api_plan_music(pid: str, req: PlanMusicReq = PlanMusicReq()) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.script:
+        raise HTTPException(status_code=400, detail="Chybi rezijni scenar.")
+    cs_path = str(PROJECTS_DIR / pid / "audio" / "music_cue_sheet.json")
+    try:
+        res = MCP_AGENTS["composer"].call_tool(
+            "build_music_cue_sheet",
+            {"project_id": pid, "out_json_path": cs_path, "visual_notes": req.visual_notes},
+            timeout=120.0,
+        )
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    proj.assets.music_cue_sheet_json = cs_path
+    _save_project(proj)
+    return {"cue_sheet": res.get("cue_sheet"), "cue_sheet_path": cs_path, "project": proj.model_dump()}
+
+
+@app.get("/api/projects/{pid}/music-cue-sheet")
+def api_get_music_cue_sheet(pid: str) -> dict[str, Any]:
+    proj = _load_project(pid)
+    cp = Path(proj.assets.music_cue_sheet_json or (PROJECTS_DIR / pid / "audio" / "music_cue_sheet.json"))
+    if not cp.is_file():
+        raise HTTPException(status_code=404, detail="music_cue_sheet.json jeste neexistuje.")
+    return {"cue_sheet": json.loads(cp.read_text(encoding="utf-8"))}
+
+
+@app.put("/api/projects/{pid}/music-cue-sheet")
+def api_put_music_cue_sheet(pid: str, sheet: MusicCueSheet) -> dict[str, Any]:
+    proj = _load_project(pid)
+    cp = PROJECTS_DIR / pid / "audio" / "music_cue_sheet.json"
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    cp.write_text(sheet.model_dump_json(indent=2), encoding="utf-8")
+    proj.assets.music_cue_sheet_json = str(cp)
+    _save_project(proj)
+    return {"cue_sheet": sheet.model_dump(), "project": proj.model_dump()}
+
+
 class ComposeAudioReq(BaseModel):
-    mode: str = "beat_cut"  # beat_cut | compose
+    mode: str = "thematic"  # thematic | beat_cut | compose
+    backend: str = "auto"  # auto | ace_step | library | synth
     target_duration_s: Optional[float] = None
     bpm: int = 96
     foley_style: str = "retro8mm"
@@ -440,8 +488,28 @@ def api_compose_audio(pid: str, req: ComposeAudioReq = ComposeAudioReq()) -> dic
     beats_path = str(adir / "beats.json")
     foley_path = str(adir / "foley.wav")
     mixed_path = str(adir / "mixed_master.m4a")
+    cs_path = str(adir / "music_cue_sheet.json")
     try:
-        if req.mode == "beat_cut":
+        if req.mode == "thematic":
+            if not Path(cs_path).is_file():
+                MCP_AGENTS["composer"].call_tool(
+                    "build_music_cue_sheet",
+                    {"project_id": pid, "out_json_path": cs_path},
+                    timeout=120.0,
+                )
+            proj.assets.music_cue_sheet_json = cs_path
+            score_res = MCP_AGENTS["composer"].call_tool(
+                "compose_thematic_score",
+                {
+                    "project_id": pid,
+                    "cue_sheet_path": cs_path,
+                    "out_path": score_path,
+                    "backend": req.backend,
+                    "target_duration_s": dur,
+                },
+                timeout=360.0,
+            )
+        elif req.mode == "beat_cut":
             lib = MCP_AGENTS["composer"].call_tool("list_music_library", {}, timeout=15.0)
             tracks = lib.get("tracks") or []
             if tracks:
@@ -593,3 +661,90 @@ def api_transcribe(pid: str, req: TranscribeReq = TranscribeReq()) -> dict[str, 
     proj.assets.subtitles_srt[req.language] = srt_path
     _save_project(proj)
     return {"transcript": res, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{pid}/export-artcraft")
+def api_export_artcraft(pid: str) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.script:
+        raise HTTPException(status_code=400, detail="Chybi rezijni scenar.")
+    results: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+
+    # 1. FilmCraft (.fcproj from OTIO)
+    if proj.assets.latest_otio and Path(proj.assets.latest_otio).is_file():
+        out_fc = str(PROJECTS_DIR / pid / "timeline" / f"{pid}.fcproj")
+        try:
+            res_fc = MCP_AGENTS["filmcraft"].call_tool(
+                "import_otio_to_fcproj",
+                {"project_id": pid, "otio_path": proj.assets.latest_otio, "out_fcproj_path": out_fc},
+                timeout=180.0,
+            )
+            proj.assets.filmcraft_fcproj = out_fc
+            results["filmcraft"] = res_fc
+        except Exception as exc:
+            errors["filmcraft"] = str(exc)[:400]
+    else:
+        errors["filmcraft"] = "Chybi OTIO timeline — nejprve sestav 480p Proxy."
+
+    # 2. EffectCraft (.ecproj title composition)
+    out_ec = str(PROJECTS_DIR / pid / "titles" / f"{pid}-titles.ecproj")
+    try:
+        res_ec = MCP_AGENTS["effectcraft"].call_tool(
+            "create_title_comp",
+            {
+                "project_id": pid,
+                "title": proj.script.intro.title or proj.script.title,
+                "subtitle": proj.script.intro.subtitle or "",
+                "year": proj.script.intro.year or proj.script.year or "",
+                "style": proj.script.style,
+                "duration_s": proj.script.intro.duration_s,
+                "out_ecproj_path": out_ec,
+            },
+            timeout=180.0,
+        )
+        proj.assets.effectcraft_project = out_ec
+        results["effectcraft"] = res_ec
+    except Exception as exc:
+        errors["effectcraft"] = str(exc)[:400]
+
+    # 3. SoundCraft (.scraft DAW session)
+    audio_tracks = [
+        p for p in [proj.assets.score_audio, proj.assets.narration_wav, proj.assets.foley_audio]
+        if p and Path(p).is_file()
+    ]
+    if audio_tracks:
+        out_sc = str(PROJECTS_DIR / pid / "audio" / f"{pid}.scraft")
+        try:
+            res_sc = MCP_AGENTS["soundcraft"].call_tool(
+                "create_daw_session",
+                {"project_id": pid, "out_scraft_path": out_sc, "audio_paths": audio_tracks, "sample_rate": 48000},
+                timeout=180.0,
+            )
+            proj.assets.soundcraft_project = out_sc
+            results["soundcraft"] = res_sc
+        except Exception as exc:
+            errors["soundcraft"] = str(exc)[:400]
+    else:
+        errors["soundcraft"] = "Chybi audio stopy — nejprve vygeneruj hudbu."
+
+    _save_project(proj)
+    return {"results": results, "errors": errors, "project": proj.model_dump()}
+
+
+@app.get("/api/projects/{pid}/download/{kind}")
+def api_download_asset(pid: str, kind: str) -> FileResponse:
+    proj = _load_project(pid)
+    mapping = {
+        "otio": (proj.assets.latest_otio, f"{pid}.otio", "application/json"),
+        "fcproj": (proj.assets.filmcraft_fcproj, f"{pid}.fcproj", "application/octet-stream"),
+        "ecproj": (proj.assets.effectcraft_project, f"{pid}-titles.ecproj", "application/octet-stream"),
+        "scraft": (proj.assets.soundcraft_project, f"{pid}.scraft", "application/octet-stream"),
+        "music_cue_sheet": (proj.assets.music_cue_sheet_json, f"{pid}-music_cue_sheet.json", "application/json"),
+    }
+    if kind not in mapping:
+        raise HTTPException(status_code=400, detail=f"Neznamy typ souboru: {kind}")
+    fpath, dl_name, mtype = mapping[kind]
+    if not fpath or not Path(fpath).is_file():
+        raise HTTPException(status_code=404, detail=f"Soubor {kind} jeste nebyl vygenerovan.")
+    return FileResponse(fpath, filename=dl_name, media_type=mtype)

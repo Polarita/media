@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir /tmp/studio_core && rm -rf /tmp/studio_core
 COPY services/agent-composer/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+COPY services/agent-composer/music_supervisor.py /app/music_supervisor.py
 COPY services/agent-composer/app.py /app/app.py
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 NUMBA_CACHE_DIR=/tmp/numba_cache LIBROSA_CACHE_DIR=/tmp/librosa_cache

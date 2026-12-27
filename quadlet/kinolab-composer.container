@@ -1,5 +1,5 @@
 [Unit]
-Description=KinoLab Studio 2027 — agent-composer (librosa beat-sync + ACE-Step 1.5 hook MCP)
+Description=KinoLab Studio 2027 — agent-composer (Music Supervisor + librosa + ACE-Step 1.5 MCP)
 After=network-online.target kinolab-studio-network.service
 Requires=kinolab-studio-network.service
 
@@ -13,9 +13,12 @@ ReadOnly=true
 NoNewPrivileges=true
 DropCapability=ALL
 Tmpfs=/tmp:rw,size=512m
+Environment=ACE_STEP_URL=http://10.0.1.28:6893
+Environment=ACE_STEP_TOKEN_FILE=/run/secrets/worker-token
 Volume=/srv/kinolab-studio/projects:/studio/projects:rw
 Volume=/srv/media/ai-video/music:/models/music:ro
 Volume=/mnt/mourek/Videa-nestrihana:/media/Videa-nestrihana:ro
+Volume=/srv/kinolab-studio/secrets/worker-token:/run/secrets/worker-token:ro
 HealthCmd=curl -fsS http://127.0.0.1:8000/health || exit 1
 HealthInterval=30s
 HealthTimeout=5s
