@@ -35,6 +35,9 @@ MCP_AGENTS = {
     "editor": MCPClient(os.environ.get("EDITOR_URL", "http://kinolab-editor:8000"), timeout=180.0),
     "titles": MCPClient(os.environ.get("TITLES_URL", "http://kinolab-titles:8000"), timeout=240.0),
     "restorer": MCPClient(os.environ.get("RESTORER_URL", "http://kinolab-restorer:8000"), timeout=60.0),
+    "composer": MCPClient(os.environ.get("COMPOSER_URL", "http://kinolab-composer:8000"), timeout=240.0),
+    "sound": MCPClient(os.environ.get("SOUND_URL", "http://kinolab-sound:8000"), timeout=240.0),
+    "translator": MCPClient(os.environ.get("TRANSLATOR_URL", "http://kinolab-translator:8000"), timeout=300.0),
     "master": MCPClient(os.environ.get("MASTER_URL", "http://kinolab-master:8000"), timeout=300.0),
 }
 
@@ -303,6 +306,8 @@ def api_build_proxy(pid: str, req: BuildProxyReq = BuildProxyReq()) -> dict[str,
     proj.assets.latest_otio = str(otio_path)
 
     proxy_path = PROJECTS_DIR / pid / "renders" / f"{pid}-proxy480.mp4"
+    sub_tracks = [{"lang": lang, "path": sp} for lang, sp in (proj.assets.subtitles_srt or {}).items() if sp and Path(sp).is_file()]
+    mixed_a = proj.assets.mixed_audio if (proj.assets.mixed_audio and Path(proj.assets.mixed_audio).is_file()) else None
     try:
         res = MCP_AGENTS["master"].call_tool(
             "compile_proxy",
@@ -311,6 +316,8 @@ def api_build_proxy(pid: str, req: BuildProxyReq = BuildProxyReq()) -> dict[str,
                 "otio_path": str(otio_path),
                 "output_path": str(proxy_path),
                 "max_video_s": req.max_video_s,
+                "mixed_audio_path": mixed_a,
+                "subtitle_tracks": sub_tracks,
             },
             timeout=300.0,
         )
@@ -343,10 +350,18 @@ def api_build_master(pid: str) -> dict[str, Any]:
     proj.assets.otio_version = ver
     proj.assets.latest_otio = str(otio_path)
     master_path = Path(proj.input_path).with_name(f"{Path(proj.input_path).stem}-studio-master.mp4")
+    sub_tracks = [{"lang": lang, "path": sp} for lang, sp in (proj.assets.subtitles_srt or {}).items() if sp and Path(sp).is_file()]
+    mixed_a = proj.assets.mixed_audio if (proj.assets.mixed_audio and Path(proj.assets.mixed_audio).is_file()) else None
     try:
         res = MCP_AGENTS["master"].call_tool(
             "compile_master",
-            {"project_id": pid, "otio_path": str(otio_path), "output_path": str(master_path)},
+            {
+                "project_id": pid,
+                "otio_path": str(otio_path),
+                "output_path": str(master_path),
+                "mixed_audio_path": mixed_a,
+                "subtitle_tracks": sub_tracks,
+            },
             timeout=1800.0,
         )
     except MCPClientError as exc:
@@ -396,3 +411,185 @@ def api_download_otio(pid: str) -> FileResponse:
     if not proj.assets.latest_otio or not Path(proj.assets.latest_otio).is_file():
         raise HTTPException(status_code=404, detail="OTIO timeline jeste nebyla vygenerovana.")
     return FileResponse(proj.assets.latest_otio, filename=f"{pid}.otio", media_type="application/json")
+
+
+class ComposeAudioReq(BaseModel):
+    mode: str = "beat_cut"  # beat_cut | compose
+    target_duration_s: Optional[float] = None
+    bpm: int = 96
+    foley_style: str = "retro8mm"
+    music_db: float = -6.0
+    foley_db: float = -24.0
+    target_lufs: float = -14.0
+
+
+@app.post("/api/projects/{pid}/compose-audio")
+def api_compose_audio(pid: str, req: ComposeAudioReq = ComposeAudioReq()) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.script:
+        raise HTTPException(status_code=400, detail="Chybi rezijni scenar.")
+    adir = PROJECTS_DIR / pid / "audio"
+    adir.mkdir(parents=True, exist_ok=True)
+    dur = float(req.target_duration_s or (proj.analysis.duration_s if proj.analysis else 45.0))
+    if proj.assets.intro_mp4 and proj.script.intro.enabled and not req.target_duration_s:
+        dur += float(proj.script.intro.duration_s)
+    if proj.assets.end_credits_mp4 and proj.script.end_credits.enabled and not req.target_duration_s:
+        dur += float(proj.script.end_credits.duration_s)
+
+    score_path = str(adir / "score.wav")
+    beats_path = str(adir / "beats.json")
+    foley_path = str(adir / "foley.wav")
+    mixed_path = str(adir / "mixed_master.m4a")
+    try:
+        if req.mode == "beat_cut":
+            lib = MCP_AGENTS["composer"].call_tool("list_music_library", {}, timeout=15.0)
+            tracks = lib.get("tracks") or []
+            if tracks:
+                score_res = MCP_AGENTS["composer"].call_tool(
+                    "cut_score_to_duration",
+                    {"source_audio_path": tracks[0]["path"], "target_duration_s": dur, "out_path": score_path},
+                    timeout=180.0,
+                )
+            else:
+                score_res = MCP_AGENTS["composer"].call_tool(
+                    "compose_score",
+                    {"project_id": pid, "target_duration_s": dur, "mood": proj.script.music_mood, "bpm": req.bpm, "out_path": score_path},
+                    timeout=180.0,
+                )
+        else:
+            score_res = MCP_AGENTS["composer"].call_tool(
+                "compose_score",
+                {"project_id": pid, "target_duration_s": dur, "mood": proj.script.music_mood, "bpm": req.bpm, "out_path": score_path},
+                timeout=180.0,
+            )
+        beats_res = MCP_AGENTS["composer"].call_tool(
+            "analyze_beats", {"audio_path": score_path, "out_json_path": beats_path}, timeout=120.0
+        )
+        foley_res = MCP_AGENTS["sound"].call_tool(
+            "generate_foley", {"project_id": pid, "duration_s": dur, "style": req.foley_style, "out_path": foley_path}, timeout=120.0
+        )
+        nar_p = proj.assets.narration_wav if (proj.assets.narration_wav and Path(proj.assets.narration_wav).is_file()) else None
+        mix_res = MCP_AGENTS["sound"].call_tool(
+            "mix_soundtrack",
+            {
+                "project_id": pid,
+                "total_duration_s": dur,
+                "out_path": mixed_path,
+                "narration_path": nar_p,
+                "music_path": score_path,
+                "foley_path": foley_path,
+                "music_db": req.music_db,
+                "foley_db": req.foley_db,
+                "ducking": bool(nar_p),
+                "target_lufs": req.target_lufs,
+            },
+            timeout=180.0,
+        )
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    proj.assets.score_audio = score_path
+    proj.assets.beats_json = beats_path
+    proj.assets.foley_audio = foley_path
+    proj.assets.mixed_audio = mixed_path
+    _save_project(proj)
+    return {"score": score_res, "beats": beats_res, "foley": foley_res, "mix": mix_res, "project": proj.model_dump()}
+
+
+class VoiceSubsReq(BaseModel):
+    narration_text: str = ""
+    voice: str = "cs_CZ-jirka-medium"
+    verify_whisper: bool = True
+    target_duration_s: Optional[float] = None
+
+
+@app.post("/api/projects/{pid}/produce-voice-subtitles")
+def api_produce_voice_subtitles(pid: str, req: VoiceSubsReq) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.script:
+        raise HTTPException(status_code=400, detail="Chybi rezijni scenar.")
+    adir = PROJECTS_DIR / pid / "audio"
+    sdir = PROJECTS_DIR / pid / "subtitles"
+    adir.mkdir(parents=True, exist_ok=True)
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    text = req.narration_text.strip() or f"Vítejte u restaurovaného filmu {proj.script.title}."
+    nar_path = str(adir / "narration_cs.wav")
+    srt_cs_path = str(sdir / "cs.srt")
+    out: dict[str, Any] = {}
+    try:
+        tts_res = MCP_AGENTS["translator"].call_tool(
+            "synthesize_narration",
+            {"project_id": pid, "text": text, "out_wav_path": nar_path, "voice": req.voice},
+            timeout=180.0,
+        )
+        out["tts"] = tts_res
+        proj.assets.narration_wav = nar_path
+
+        if req.verify_whisper:
+            stt_res = MCP_AGENTS["translator"].call_tool(
+                "transcribe_audio",
+                {"project_id": pid, "input_path": nar_path, "language": "cs", "model_size": "tiny", "out_srt_path": srt_cs_path},
+                timeout=240.0,
+            )
+            out["stt"] = stt_res
+        else:
+            ch_res = MCP_AGENTS["translator"].call_tool(
+                "generate_chapter_subtitles",
+                {"project_id": pid, "chapters": [c.model_dump() for c in proj.script.chapters], "out_srt_path": srt_cs_path, "language": "cs"},
+                timeout=60.0,
+            )
+            out["chapters_srt"] = ch_res
+        proj.assets.subtitles_srt["cs"] = srt_cs_path
+
+        # Remix soundtrack with sidechain ducking under the Czech narration
+        if proj.assets.score_audio and Path(proj.assets.score_audio).is_file():
+            dur = float(req.target_duration_s or (proj.analysis.duration_s if proj.analysis else 45.0))
+            mixed_path = str(adir / "mixed_master.m4a")
+            mix_res = MCP_AGENTS["sound"].call_tool(
+                "mix_soundtrack",
+                {
+                    "project_id": pid,
+                    "total_duration_s": dur,
+                    "out_path": mixed_path,
+                    "narration_path": nar_path,
+                    "music_path": proj.assets.score_audio,
+                    "foley_path": proj.assets.foley_audio if (proj.assets.foley_audio and Path(proj.assets.foley_audio).is_file()) else None,
+                    "music_db": -6.0,
+                    "foley_db": -24.0,
+                    "ducking": True,
+                    "target_lufs": -14.0,
+                },
+                timeout=180.0,
+            )
+            out["mix"] = mix_res
+            proj.assets.mixed_audio = mixed_path
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    _save_project(proj)
+    return {**out, "project": proj.model_dump()}
+
+
+class TranscribeReq(BaseModel):
+    language: str = "cs"
+    model_size: str = "tiny"
+
+
+@app.post("/api/projects/{pid}/transcribe")
+def api_transcribe(pid: str, req: TranscribeReq = TranscribeReq()) -> dict[str, Any]:
+    proj = _load_project(pid)
+    sdir = PROJECTS_DIR / pid / "subtitles"
+    sdir.mkdir(parents=True, exist_ok=True)
+    srt_path = str(sdir / f"{req.language}.srt")
+    try:
+        res = MCP_AGENTS["translator"].call_tool(
+            "transcribe_audio",
+            {"project_id": pid, "input_path": proj.input_path, "language": req.language, "model_size": req.model_size, "out_srt_path": srt_path},
+            timeout=600.0,
+        )
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    proj.assets.subtitles_srt[req.language] = srt_path
+    _save_project(proj)
+    return {"transcript": res, "project": proj.model_dump()}

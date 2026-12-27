@@ -1,4 +1,4 @@
-"""KinoLab Studio 2027 — agent-master (OTIO -> FFmpeg Proxy/Master compiler, QC & Jellyfin publisher)."""
+"""KinoLab Studio 2027 — agent-master (OTIO -> FFmpeg Proxy/Master compiler, subtitles, QC & Jellyfin publisher)."""
 
 from __future__ import annotations
 
@@ -28,8 +28,10 @@ MUSIC_DIR = Path("/models/music")
 JELLYFIN_KEY_PATH = Path("/secrets/jellyfin-api-key")
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "http://10.0.1.58:8096").rstrip("/")
 
+LANG_MAP_3 = {"cs": "ces", "ces": "ces", "en": "eng", "eng": "eng", "de": "deu", "deu": "deu", "sk": "slk", "slk": "slk"}
+
 app = FastAPI(title="KinoLab Studio — agent-master")
-mcp = MCPRegistry(server_name="kinolab-master", version="0.1.0")
+mcp = MCPRegistry(server_name="kinolab-master", version="0.2.0")
 
 
 def _safe_path(raw: str) -> Path:
@@ -80,6 +82,8 @@ def _compile_timeline(
     preset: str,
     max_video_s: Optional[float] = None,
     loudnorm_lufs: float = -14.0,
+    mixed_audio_path: Optional[str] = None,
+    subtitle_tracks: Optional[list[dict[str, str]]] = None,
 ) -> dict[str, Any]:
     plan = extract_render_plan(otio_path)
     segments = plan["segments"]
@@ -91,6 +95,21 @@ def _compile_timeline(
     audio_mode = plan.get("audio_mode", "music_cc")
     out_p = _safe_path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    ext_audio: Optional[Path] = None
+    if mixed_audio_path:
+        cand = _safe_path(mixed_audio_path)
+        if cand.is_file():
+            ext_audio = cand
+
+    valid_subs: list[tuple[Path, str]] = []
+    for sub in (subtitle_tracks or []):
+        sp = sub.get("path")
+        lang = LANG_MAP_3.get(str(sub.get("lang", "cs")).lower(), "ces")
+        if sp:
+            rp = _safe_path(sp)
+            if rp.is_file():
+                valid_subs.append((rp, lang))
 
     # Optionally truncate main footage duration for fast 480p proxy preview
     compiled_segs: list[dict[str, Any]] = []
@@ -116,9 +135,6 @@ def _compile_timeline(
             chapters.append({"title": seg["name"].replace("ChapterCard_", "Kapitola "), "start_s": cursor, "end_s": cursor + d})
         elif seg["role"] == "end_credits":
             chapters.append({"title": "Závěrečné titulky", "start_s": cursor, "end_s": cursor + d})
-        elif seg["role"] == "main" and not max_video_s and plan.get("chapters"):
-            # Keep planner chapter marks if not proxy-truncated
-            pass
         cursor += d
     if not max_video_s and len(plan.get("chapters") or []) >= 2:
         chapters = plan["chapters"]
@@ -146,7 +162,7 @@ def _compile_timeline(
                 vf_parts.append(f"fade=t=out:st={dur - fade_s:.2f}:d={fade_s:.2f}")
             vf = ",".join(vf_parts)
 
-            has_a = _has_audio_stream(src) and seg["role"] == "main" and audio_mode != "music_cc" and audio_mode != "mute"
+            has_a = (not ext_audio) and _has_audio_stream(src) and seg["role"] == "main" and audio_mode not in ("music_cc", "mute")
             if has_a:
                 cmd = [
                     "ffmpeg", "-y", "-v", "error",
@@ -183,40 +199,53 @@ def _compile_timeline(
         meta_file.write_text(_ffmetadata_chapters(plan.get("title", "KinoLab"), chapters), encoding="utf-8")
 
         final_tmp = out_p.with_suffix(".tmp.mp4")
-        music = _find_music() if audio_mode == "music_cc" else None
-        if music is not None:
-            fade_out_st = max(0.0, total_dur - 2.2)
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", str(joined),
-                "-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(music),
-                "-i", str(meta_file),
-                "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "2", "-map_chapters", "2",
-                "-c:v", "copy",
-                "-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.2f}:d=2.0",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-shortest", "-movflags", "+faststart",
-                str(final_tmp),
-            ]
-        elif audio_mode == "mute":
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", str(joined), "-i", str(meta_file),
-                "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1",
-                "-c", "copy", "-movflags", "+faststart",
-                str(final_tmp),
-            ]
+        inputs = ["-i", str(joined)]
+        audio_input_idx = 0
+        audio_filter_args: list[str] = []
+        audio_codec_args = ["-c:a", "copy"]
+
+        if ext_audio is not None:
+            audio_input_idx = 1
+            inputs += ["-i", str(ext_audio)]
+            audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
         else:
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", str(joined), "-i", str(meta_file),
-                "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1",
-                "-c:v", "copy",
-                "-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-movflags", "+faststart",
-                str(final_tmp),
-            ]
+            music = _find_music() if audio_mode == "music_cc" else None
+            if music is not None:
+                audio_input_idx = 1
+                inputs += ["-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(music)]
+                fade_out_st = max(0.0, total_dur - 2.2)
+                audio_filter_args = ["-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.2f}:d=2.0"]
+                audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+            elif audio_mode != "mute":
+                audio_filter_args = ["-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11"]
+                audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+
+        meta_idx = 1 + (1 if audio_input_idx == 1 else 0)
+        inputs += ["-i", str(meta_file)]
+
+        map_args = ["-map", "0:v:0", "-map", f"{audio_input_idx}:a:0", "-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)]
+        sub_codec_args: list[str] = []
+        sub_meta_args: list[str] = []
+        for s_i, (s_path, s_lang) in enumerate(valid_subs):
+            in_idx = meta_idx + 1 + s_i
+            inputs += ["-i", str(s_path)]
+            map_args += ["-map", f"{in_idx}:0"]
+            sub_meta_args += [f"-metadata:s:s:{s_i}", f"language={s_lang}"]
+        if valid_subs:
+            sub_codec_args = ["-c:s", "mov_text"]
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            *inputs,
+            *map_args,
+            "-c:v", "copy",
+            *audio_filter_args,
+            *audio_codec_args,
+            *sub_codec_args,
+            *sub_meta_args,
+            "-t", f"{total_dur:.3f}", "-movflags", "+faststart",
+            str(final_tmp),
+        ]
         subprocess.run(cmd, check=True)
         os.replace(str(final_tmp), str(out_p))
 
@@ -226,7 +255,7 @@ def _compile_timeline(
 
 @mcp.register(
     name="compile_proxy",
-    description="Skompiluje rychly 480p proxy nahled z OTIO timeline vcetne titulku, kapitol a prechodu.",
+    description="Skompiluje rychly 480p proxy nahled z OTIO timeline vcetne titulku, kapitol, mixu zvuku a prepinatelnych .srt.",
     input_schema={
         "type": "object",
         "properties": {
@@ -234,17 +263,29 @@ def _compile_timeline(
             "otio_path": {"type": "string"},
             "output_path": {"type": "string"},
             "max_video_s": {"type": "number", "default": 30.0},
+            "mixed_audio_path": {"type": "string"},
+            "subtitle_tracks": {"type": "array"},
         },
         "required": ["project_id", "otio_path", "output_path"],
     },
 )
-def tool_compile_proxy(project_id: str, otio_path: str, output_path: str, max_video_s: float = 30.0) -> dict[str, Any]:
-    return _compile_timeline(otio_path, output_path, width=854, height=480, crf=23, preset="veryfast", max_video_s=max_video_s)
+def tool_compile_proxy(
+    project_id: str,
+    otio_path: str,
+    output_path: str,
+    max_video_s: float = 30.0,
+    mixed_audio_path: Optional[str] = None,
+    subtitle_tracks: Optional[list[dict[str, str]]] = None,
+) -> dict[str, Any]:
+    return _compile_timeline(
+        otio_path, output_path, width=854, height=480, crf=23, preset="veryfast",
+        max_video_s=max_video_s, mixed_audio_path=mixed_audio_path, subtitle_tracks=subtitle_tracks,
+    )
 
 
 @mcp.register(
     name="compile_master",
-    description="Skompiluje plny 1080p master z OTIO timeline (CRF 17, EBU R128 -14 LUFS, vlozene kapitoly).",
+    description="Skompiluje plny 1080p master z OTIO timeline (CRF 17, EBU R128 -14 LUFS, kapitoly, prepinatelne titulky).",
     input_schema={
         "type": "object",
         "properties": {
@@ -252,17 +293,29 @@ def tool_compile_proxy(project_id: str, otio_path: str, output_path: str, max_vi
             "otio_path": {"type": "string"},
             "output_path": {"type": "string"},
             "loudnorm_lufs": {"type": "number", "default": -14.0},
+            "mixed_audio_path": {"type": "string"},
+            "subtitle_tracks": {"type": "array"},
         },
         "required": ["project_id", "otio_path", "output_path"],
     },
 )
-def tool_compile_master(project_id: str, otio_path: str, output_path: str, loudnorm_lufs: float = -14.0) -> dict[str, Any]:
-    return _compile_timeline(otio_path, output_path, width=1920, height=1080, crf=17, preset="fast", max_video_s=None, loudnorm_lufs=loudnorm_lufs)
+def tool_compile_master(
+    project_id: str,
+    otio_path: str,
+    output_path: str,
+    loudnorm_lufs: float = -14.0,
+    mixed_audio_path: Optional[str] = None,
+    subtitle_tracks: Optional[list[dict[str, str]]] = None,
+) -> dict[str, Any]:
+    return _compile_timeline(
+        otio_path, output_path, width=1920, height=1080, crf=17, preset="fast",
+        max_video_s=None, loudnorm_lufs=loudnorm_lufs, mixed_audio_path=mixed_audio_path, subtitle_tracks=subtitle_tracks,
+    )
 
 
 @mcp.register(
     name="qc_verify",
-    description="Provede technickou QC kontrolu videa (ffprobe, kapitoly, velikost, SHA-256).",
+    description="Provede technickou QC kontrolu videa (ffprobe, titulky, kapitoly, velikost, SHA-256).",
     input_schema={"type": "object", "properties": {"video_path": {"type": "string"}}, "required": ["video_path"]},
 )
 def tool_qc_verify(video_path: str) -> dict[str, Any]:
@@ -280,6 +333,10 @@ def tool_qc_verify(video_path: str) -> dict[str, Any]:
             h.update(chunk)
     vstream = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     astream = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
+    sub_streams = [
+        {"codec": s.get("codec_name"), "language": (s.get("tags") or {}).get("language", "")}
+        for s in info.get("streams", []) if s.get("codec_type") == "subtitle"
+    ]
     return {
         "path": str(p),
         "size_bytes": p.stat().st_size,
@@ -299,6 +356,7 @@ def tool_qc_verify(video_path: str) -> dict[str, Any]:
             "sample_rate": astream.get("sample_rate"),
             "channels": astream.get("channels"),
         },
+        "subtitles": sub_streams,
         "chapters": [
             {"title": (c.get("tags") or {}).get("title", ""), "start_time": c.get("start_time"), "end_time": c.get("end_time")}
             for c in info.get("chapters", [])

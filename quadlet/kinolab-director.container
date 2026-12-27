@@ -1,6 +1,6 @@
 [Unit]
 Description=KinoLab Studio 2027 — studio-director (AI Film Director Orchestrator + Web UI :6900)
-After=network-online.target kinolab-studio-network.service kinolab-editor.service kinolab-titles.service kinolab-restorer.service kinolab-master.service
+After=network-online.target kinolab-studio-network.service kinolab-editor.service kinolab-titles.service kinolab-restorer.service kinolab-master.service kinolab-composer.service kinolab-sound.service kinolab-translator.service
 Requires=kinolab-studio-network.service
 
 [Container]
@@ -14,13 +14,13 @@ ReadOnly=true
 NoNewPrivileges=true
 DropCapability=ALL
 Tmpfs=/tmp:rw,size=256m
-PodmanArgs=--add-host=kinolab-editor:10.89.10.11
-PodmanArgs=--add-host=kinolab-titles:10.89.10.12
-PodmanArgs=--add-host=kinolab-restorer:10.89.10.13
-PodmanArgs=--add-host=kinolab-master:10.89.10.14
+PodmanArgs=--add-host=kinolab-editor:10.89.10.11 --add-host=kinolab-titles:10.89.10.12 --add-host=kinolab-restorer:10.89.10.13 --add-host=kinolab-master:10.89.10.14 --add-host=kinolab-composer:10.89.10.16 --add-host=kinolab-sound:10.89.10.17 --add-host=kinolab-translator:10.89.10.18
 Environment=EDITOR_URL=http://kinolab-editor:8000
 Environment=TITLES_URL=http://kinolab-titles:8000
 Environment=RESTORER_URL=http://kinolab-restorer:8000
+Environment=COMPOSER_URL=http://kinolab-composer:8000
+Environment=SOUND_URL=http://kinolab-sound:8000
+Environment=TRANSLATOR_URL=http://kinolab-translator:8000
 Environment=MASTER_URL=http://kinolab-master:8000
 Volume=/srv/kinolab-studio/projects:/studio/projects:rw
 Volume=/mnt/mourek/Videa-nestrihana:/media/Videa-nestrihana:ro

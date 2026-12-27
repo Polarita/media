@@ -150,6 +150,12 @@ class RenderedAssets(BaseModel):
     restored_mp4: Optional[str] = None
     latest_otio: Optional[str] = None
     otio_version: int = 0
+    score_audio: Optional[str] = None
+    beats_json: Optional[str] = None
+    foley_audio: Optional[str] = None
+    narration_wav: Optional[str] = None
+    mixed_audio: Optional[str] = None
+    subtitles_srt: dict[str, str] = Field(default_factory=dict)
 
 
 class ProjectManifest(BaseModel):
