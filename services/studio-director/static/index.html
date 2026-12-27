@@ -144,13 +144,16 @@
           <h2>🛠 ArtCraft Pro Export (FilmCraft · EffectCraft · SoundCraft)</h2>
           <div class="small">Převede projekt z KinoLab Studia do nativních otevřených projektů ArtCraft (<b>.fcproj</b>, <b>.ecproj</b>, <b>.scraft</b>) pro ruční doladění nebo Live MCP na <code>wendyho-pc</code>.</div>
           <div class="row">
-            <button onclick="exportArtCraft()">🎬 Vyexportovat do ArtCraft (.fcproj / .ecproj / .scraft)</button>
-            <a id="dlFcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ FilmCraft (.fcproj)</a>
-            <a id="dlEcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ EffectCraft (.ecproj)</a>
-            <a id="dlScraft" href="#" style="color:var(--info);font-size:13px;display:none">⬇ SoundCraft (.scraft)</a>
-            <a id="dlCueJson" href="#" style="color:var(--info);font-size:13px;display:none">⬇ Cue Sheet (.json)</a>
+            <button onclick="exportArtCraft()">🎬 Export (.fcproj / .ecproj / .scraft)</button>
+            <button class="sec" onclick="generateArtwork()">🖼 Plakát &amp; Fanart (PhotoCraft)</button>
+            <a id="dlFcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .fcproj</a>
+            <a id="dlEcproj" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .ecproj</a>
+            <a id="dlScraft" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .scraft</a>
+            <a id="dlPcraft" href="#" style="color:var(--info);font-size:13px;display:none">⬇ .pcraft</a>
+            <a id="dlCueJson" href="#" style="color:var(--info);font-size:13px;display:none">⬇ Cue Sheet</a>
           </div>
           <div id="artcraftMeta" class="small" style="margin-top:6px"></div>
+          <div id="artworkPreview" class="preview-grid" style="display:none;grid-template-columns:220px 1fr;"></div>
         </div>
 
         <div id="proxyCard" class="card" style="display:none">
@@ -160,7 +163,10 @@
         </div>
 
         <div class="card">
-          <h2>🎞 Detekované scény</h2>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <h2 style="margin:0">🎞 Detekované scény</h2>
+            <button class="sec" onclick="describeScenes()">👁 Automaticky popsat scény (CV/VLM)</button>
+          </div>
           <div id="scenesGrid" class="scenes"></div>
         </div>
       </div>
@@ -307,6 +313,13 @@ function openProject(p) {
   setDl('dlEcproj', 'ecproj', !!p.assets?.effectcraft_project);
   setDl('dlScraft', 'scraft', !!p.assets?.soundcraft_project);
   setDl('dlCueJson', 'music_cue_sheet', !!p.assets?.music_cue_sheet_json);
+  setDl('dlPcraft', 'photocraft', !!p.assets?.photocraft_project);
+  const aw = document.getElementById('artworkPreview');
+  if (p.assets?.poster_jpg || p.assets?.fanart_jpg) {
+    aw.style.display = 'grid';
+    aw.innerHTML = (p.assets?.poster_jpg ? `<div><div class="small">poster.jpg (1000×1500)</div><img src="/projects-files/${p.project_id}/artwork/poster.jpg?t=${ts}" /></div>` : '')
+      + (p.assets?.fanart_jpg ? `<div><div class="small">fanart.jpg (1920×1080)</div><img src="/projects-files/${p.project_id}/artwork/fanart.jpg?t=${ts}" /></div>` : '');
+  } else { aw.style.display = 'none'; aw.innerHTML = ''; }
   if (p.assets?.music_cue_sheet_json) loadCueSheet(p.project_id);
   else {
     document.getElementById('cueSheetSummary').textContent = 'Hudební scénář ještě nebyl vygenerován.';
@@ -315,7 +328,7 @@ function openProject(p) {
   const sg = document.getElementById('scenesGrid');
   sg.innerHTML = '';
   for (const sc of (a?.scenes || [])) {
-    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span><b>#${sc.index+1}</b><div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma})</div></div></div>`;
+    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span><b>#${sc.index+1}</b><div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma}${sc.faces_count ? ` · ${sc.faces_count}👤` : ''})</div>${sc.visual_caption ? `<div class="small" style="margin-top:3px;color:#c9d1d9">${esc(sc.visual_caption)}</div>` : ''}</div></div>`;
   }
   loadProjects();
 }
@@ -494,6 +507,26 @@ async function produceVoiceSubs() {
     log(`Komentář + titulky hotové (${res.stt?.segments?.length || 0} segmentů).`);
     openProject(res.project);
   } catch (e) { log('Chyba komentáře/titulků: ' + e.message); alert(e.message); }
+}
+
+async function describeScenes() {
+  if (!currentProject) return;
+  try {
+    log('Automaticky popisuji scény (OpenCV + volitelný VLM)…');
+    const res = await api(`/api/projects/${currentProject.project_id}/describe-scenes`, {method:'POST'});
+    log(`Popis hotový pro ${(res.analysis?.scenes || []).length} scén.`);
+    openProject(res.project);
+  } catch (e) { log('Chyba popisu scén: ' + e.message); alert(e.message); }
+}
+
+async function generateArtwork() {
+  if (!currentProject) return;
+  try {
+    log('Generuji poster.jpg, fanart.jpg a poster.pcraft přes PhotoCraft…');
+    const res = await api(`/api/projects/${currentProject.project_id}/generate-artwork`, {method:'POST', body: JSON.stringify({})});
+    log('Artwork hotový (PhotoCraft).');
+    openProject(res.project);
+  } catch (e) { log('Chyba artworku: ' + e.message); alert(e.message); }
 }
 
 loadAgents(); loadDir(); loadProjects();

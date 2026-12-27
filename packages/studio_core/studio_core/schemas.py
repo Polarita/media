@@ -27,6 +27,11 @@ class SceneInfo(BaseModel):
     sharpness: float = 0.0
     keyframe_relpath: Optional[str] = None
     label: str = ""
+    visual_caption: str = ""
+    visual_tags: list[str] = Field(default_factory=list)
+    faces_count: int = 0
+    warmth: float = 0.0
+    motion_score: float = 0.0
 
 
 class VideoAnalysis(BaseModel):
@@ -190,6 +195,9 @@ class RenderedAssets(BaseModel):
     filmcraft_fcproj: Optional[str] = None
     effectcraft_project: Optional[str] = None
     soundcraft_project: Optional[str] = None
+    poster_jpg: Optional[str] = None
+    fanart_jpg: Optional[str] = None
+    photocraft_project: Optional[str] = None
 
 
 class ProjectManifest(BaseModel):

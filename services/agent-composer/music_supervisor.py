@@ -151,6 +151,26 @@ def _build_cue_profile(
         if scenes_in_span
         else 12.0
     )
+    avg_warmth = (
+        sum(float(s.get("warmth", 0.0)) for s in scenes_in_span) / len(scenes_in_span)
+        if scenes_in_span
+        else 0.0
+    )
+    avg_motion = (
+        sum(float(s.get("motion_score", 0.0)) for s in scenes_in_span) / len(scenes_in_span)
+        if scenes_in_span
+        else 0.0
+    )
+    max_faces = max((int(s.get("faces_count", 0) or 0) for s in scenes_in_span), default=0)
+    auto_captions = [str(s.get("visual_caption", "")).strip() for s in scenes_in_span if str(s.get("visual_caption", "")).strip()]
+    auto_tags = sorted({t for s in scenes_in_span for t in (s.get("visual_tags") or [])})
+    auto_vis_summary = ""
+    if auto_captions:
+        # Pick up to 2 representative unique captions for compact summary
+        uniq = list(dict.fromkeys(auto_captions))
+        auto_vis_summary = " / ".join(uniq[:2])
+        if max_faces > 0 and "osob" not in auto_vis_summary.lower():
+            auto_vis_summary += f" (osoby: {max_faces})"
 
     era = ctx["era"]
     gkey = ctx["global_key"]
@@ -179,7 +199,9 @@ def _build_cue_profile(
             base_bpm = 88 if avg_brightness < 45 else 92
             bpm = int(max(76, min(104, round(base_bpm + min(10.0, cuts_per_min * 1.4)))))
             energy = round(max(0.28, min(0.52, 0.32 + (avg_brightness / 255.0) * 0.25)), 2)
-            vis = visual_note or (
+            if avg_motion >= 0.30:
+                bpm = min(108, bpm + 4)
+            vis = visual_note or auto_vis_summary or (
                 f"Černobílé archivní záběry ({int(round(bw_ratio*100))}% ČB, jas {avg_brightness:.0f}, "
                 f"{len(scenes_in_span)} scén, {cuts_per_min:.1f} střihů/min)"
             )
@@ -188,10 +210,10 @@ def _build_cue_profile(
             mood = "playful warm joyful nostalgic retro"
             genre = "90s retro funk groove"
             instruments = ["warm funky bassline", "vintage Rhodes keys", "soft disco-funk rhythm guitar", "light tight drums"]
-            base_bpm = 104 if avg_chroma > 18 else 98
-            bpm = int(max(94, min(118, round(base_bpm + min(10.0, cuts_per_min * 1.2)))))
-            energy = round(max(0.58, min(0.84, 0.62 + (avg_chroma / 45.0) * 0.16)), 2)
-            vis = visual_note or (
+            base_bpm = 104 if (avg_chroma > 18 or avg_warmth > 8 or max_faces >= 1) else 98
+            bpm = int(max(94, min(122, round(base_bpm + min(10.0, cuts_per_min * 1.2) + avg_motion * 8.0))))
+            energy = round(max(0.58, min(0.88, 0.62 + (avg_chroma / 45.0) * 0.14 + avg_motion * 0.12)), 2)
+            vis = visual_note or auto_vis_summary or (
                 f"Teplé barevné záběry z oslavy/mejdanu (chroma {avg_chroma:.1f}, jas {avg_brightness:.0f}, "
                 f"{len(scenes_in_span)} scén)"
             )
@@ -200,8 +222,9 @@ def _build_cue_profile(
             genre = "indie acoustic cinematic"
             instruments = ["fingerpicked acoustic guitar", "warm piano", "light percussion", "soft analog strings"]
             bpm = int(max(84, min(112, round(92 + min(12.0, cuts_per_min * 1.5)))))
-            energy = round(max(0.45, min(0.75, 0.50 + (avg_chroma / 50.0) * 0.2)), 2)
-            vis = visual_note or f"Barevná pasáž ({len(scenes_in_span)} scén, jas {avg_brightness:.0f}, chroma {avg_chroma:.1f})"
+            bpm = int(max(84, min(118, round(bpm + avg_motion * 8.0 + (3.0 if "people" in auto_tags else 0.0)))))
+            energy = round(max(0.45, min(0.82, 0.50 + (avg_chroma / 50.0) * 0.18 + avg_motion * 0.10)), 2)
+            vis = visual_note or auto_vis_summary or f"Barevná pasáž ({len(scenes_in_span)} scén, jas {avg_brightness:.0f}, chroma {avg_chroma:.1f})"
 
     if dlg_density >= 0.25:
         energy = round(max(0.22, energy - 0.16), 2)

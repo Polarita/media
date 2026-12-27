@@ -43,6 +43,7 @@ MCP_AGENTS = {
     "filmcraft": MCPClient(os.environ.get("FILMCRAFT_URL", "http://kinolab-filmcraft:8000"), timeout=180.0),
     "soundcraft": MCPClient(os.environ.get("SOUNDCRAFT_URL", "http://kinolab-soundcraft:8000"), timeout=180.0),
     "effectcraft": MCPClient(os.environ.get("EFFECTCRAFT_URL", "http://kinolab-effectcraft:8000"), timeout=180.0),
+    "photocraft": MCPClient(os.environ.get("PHOTOCRAFT_URL", "http://kinolab-photocraft:8000"), timeout=180.0),
 }
 
 app = FastAPI(title="KinoLab Studio 2027 — AI Film Director")
@@ -741,6 +742,9 @@ def api_download_asset(pid: str, kind: str) -> FileResponse:
         "ecproj": (proj.assets.effectcraft_project, f"{pid}-titles.ecproj", "application/octet-stream"),
         "scraft": (proj.assets.soundcraft_project, f"{pid}.scraft", "application/octet-stream"),
         "music_cue_sheet": (proj.assets.music_cue_sheet_json, f"{pid}-music_cue_sheet.json", "application/json"),
+        "poster": (proj.assets.poster_jpg, f"{pid}-poster.jpg", "image/jpeg"),
+        "fanart": (proj.assets.fanart_jpg, f"{pid}-fanart.jpg", "image/jpeg"),
+        "photocraft": (proj.assets.photocraft_project, f"{pid}-poster.pcraft", "application/octet-stream"),
     }
     if kind not in mapping:
         raise HTTPException(status_code=400, detail=f"Neznamy typ souboru: {kind}")
@@ -748,3 +752,44 @@ def api_download_asset(pid: str, kind: str) -> FileResponse:
     if not fpath or not Path(fpath).is_file():
         raise HTTPException(status_code=404, detail=f"Soubor {kind} jeste nebyl vygenerovan.")
     return FileResponse(fpath, filename=dl_name, media_type=mtype)
+
+
+@app.post("/api/projects/{pid}/describe-scenes")
+def api_describe_scenes(pid: str) -> dict[str, Any]:
+    proj = _load_project(pid)
+    try:
+        res = MCP_AGENTS["editor"].call_tool("describe_existing_scenes", {"project_id": pid}, timeout=180.0)
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    proj.analysis = VideoAnalysis.model_validate(res)
+    _save_project(proj)
+    return {"analysis": proj.analysis.model_dump(), "project": proj.model_dump()}
+
+
+class ArtworkReq(BaseModel):
+    keyframe_path: Optional[str] = None
+
+
+@app.post("/api/projects/{pid}/generate-artwork")
+def api_generate_artwork(pid: str, req: ArtworkReq = ArtworkReq()) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.script:
+        raise HTTPException(status_code=400, detail="Chybi rezijni scenar.")
+    params: dict[str, Any] = {
+        "project_id": pid,
+        "title": proj.script.intro.title or proj.script.title,
+        "subtitle": proj.script.intro.subtitle or "",
+        "year": proj.script.intro.year or proj.script.year or "",
+        "style": proj.script.style,
+    }
+    if req.keyframe_path:
+        params["keyframe_path"] = req.keyframe_path
+    try:
+        res = MCP_AGENTS["photocraft"].call_tool("generate_film_artwork", params, timeout=180.0)
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    proj.assets.poster_jpg = res.get("poster_jpg")
+    proj.assets.fanart_jpg = res.get("fanart_jpg")
+    proj.assets.photocraft_project = res.get("photocraft_project")
+    _save_project(proj)
+    return {"artwork": res, "project": proj.model_dump()}

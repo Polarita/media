@@ -14,6 +14,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from scenedetect import ContentDetector, SceneManager, open_video
 
+from scene_describer import describe_scene
 from studio_core.mcp_server import MCPRegistry
 from studio_core.schemas import SceneInfo, VideoAnalysis, validate_project_id
 
@@ -217,6 +218,14 @@ def tool_analyze_video(
             kf_name = f"scene_{idx:03d}.jpg"
             cv2.imwrite(str(kf_dir / kf_name), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
             kf_rel = f"keyframes/{kf_name}"
+            bgr_prev = _extract_frame(path, max(st, mid - 1.0)) if (en - st) >= 2.6 else None
+            bgr_next = _extract_frame(path, min(en - 0.1, mid + 1.0)) if (en - st) >= 2.6 else None
+            desc = describe_scene(
+                bgr_mid=bgr, bgr_prev=bgr_prev, bgr_next=bgr_next,
+                is_bw=is_bw, brightness=brightness, chroma=chroma, sharpness=sharpness,
+            )
+        else:
+            desc = {"visual_caption": "", "visual_tags": [], "faces_count": 0, "warmth": 0.0, "motion_score": 0.0}
         scenes_out.append(
             SceneInfo(
                 index=idx,
@@ -229,6 +238,11 @@ def tool_analyze_video(
                 sharpness=sharpness,
                 keyframe_relpath=kf_rel,
                 label=f"{'ČB' if is_bw else 'Barva'} · Scéna {idx + 1}",
+                visual_caption=desc["visual_caption"],
+                visual_tags=desc["visual_tags"],
+                faces_count=desc["faces_count"],
+                warmth=desc["warmth"],
+                motion_score=desc["motion_score"],
             )
         )
 
@@ -255,3 +269,43 @@ app.include_router(mcp.router())
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {"status": "ok", "service": "kinolab-editor", "tools": list(mcp.tools.keys())}
+
+
+@mcp.register(
+    name="describe_existing_scenes",
+    description="Doplni automaticky vizualni popis scen (CV obličej/teplota/pohyb + volitelny VLM) do existujiciho scenes.json.",
+    input_schema={"type": "object", "properties": {"project_id": {"type": "string"}}, "required": ["project_id"]},
+)
+def tool_describe_existing_scenes(project_id: str) -> dict[str, Any]:
+    pid = validate_project_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    scenes_file = pdir / "scenes.json"
+    if not scenes_file.is_file():
+        raise FileNotFoundError(f"scenes.json nenalezen: {scenes_file}")
+    analysis = VideoAnalysis.model_validate_json(scenes_file.read_text(encoding="utf-8"))
+    src_path = Path(analysis.input_path)
+    can_read_video = src_path.is_file()
+
+    for sc in analysis.scenes:
+        bgr = None
+        if sc.keyframe_relpath:
+            kfp = pdir / sc.keyframe_relpath
+            if kfp.is_file():
+                bgr = cv2.imread(str(kfp), cv2.IMREAD_COLOR)
+        if bgr is None:
+            continue
+        mid = sc.start_s + sc.duration_s * 0.5
+        bgr_prev = _extract_frame(src_path, max(sc.start_s, mid - 1.0)) if (can_read_video and sc.duration_s >= 2.6) else None
+        bgr_next = _extract_frame(src_path, min(sc.end_s - 0.1, mid + 1.0)) if (can_read_video and sc.duration_s >= 2.6) else None
+        desc = describe_scene(
+            bgr_mid=bgr, bgr_prev=bgr_prev, bgr_next=bgr_next,
+            is_bw=sc.is_bw, brightness=sc.brightness, chroma=sc.mean_chroma, sharpness=sc.sharpness,
+        )
+        sc.visual_caption = desc["visual_caption"]
+        sc.visual_tags = desc["visual_tags"]
+        sc.faces_count = desc["faces_count"]
+        sc.warmth = desc["warmth"]
+        sc.motion_score = desc["motion_score"]
+
+    scenes_file.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+    return analysis.model_dump()

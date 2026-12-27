@@ -83,21 +83,23 @@ export const IntroTitle: React.FC<IntroTitleProps> = ({
     >
       {/* Film grain & sprocket framing for retro8mm */}
       {style === "retro8mm" && (
-        <AbsoluteFill
+        <div
           style={{
+            position: "absolute",
+            inset: 34,
             boxShadow: "inset 0 0 180px rgba(0,0,0,0.85)",
             border: `2px solid ${pal.frameBorder}`,
-            margin: 34,
             borderRadius: 10,
             pointerEvents: "none",
           }}
         />
       )}
       {style === "classic" && (
-        <AbsoluteFill
+        <div
           style={{
+            position: "absolute",
+            inset: 48,
             border: `1px solid ${pal.frameBorder}`,
-            margin: 48,
             pointerEvents: "none",
           }}
         />

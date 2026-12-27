@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir /tmp/studio_core && rm -rf /tmp/studio_core
 COPY services/agent-editor/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+COPY services/agent-editor/scene_describer.py /app/scene_describer.py
 COPY services/agent-editor/app.py /app/app.py
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
