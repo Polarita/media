@@ -1,0 +1,145 @@
+name: media-fulnek
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Prague
+    network_mode: host
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - /srv/media/jellyfin/config:/config
+      - /srv/media/jellyfin/cache:/cache
+      - /mnt/media/Filmy:/media/Filmy:ro
+      - /mnt/media/Serialy:/media/Serialy:ro
+      - /mnt/media/Videa:/media/Videa:ro
+      - /mnt/mourek/Videa-nestrihana:/media/Videa-nestrihana:ro
+      - /mnt/media/Fotky:/media/Fotky:ro
+      - /srv/media/jellyfin/web-config.json:/jellyfin/jellyfin-web/config.json:ro
+      - /srv/media/jellyfin/web-index.html:/jellyfin/jellyfin-web/index.html:ro
+      - /srv/media/jellyfin/kinolab-nav.js:/jellyfin/jellyfin-web/kinolab-nav.js:ro
+    mem_limit: 2g
+
+  immich-server:
+    container_name: immich_server
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
+    user: "1000:1000"
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - /srv/media/immich/data:/data
+      - /mnt/immich-hdd/upload:/data/upload
+      - /mnt/immich-hdd/library:/data/library
+      - /srv/media/immich/cache:/cache
+      - /mnt/media/Fotky:/mnt/external/Fotky:ro
+      - /mnt/media/Videa:/mnt/external/Videa:ro
+      - /etc/localtime:/etc/localtime:ro
+    env_file:
+      - .env
+    ports:
+      - "2283:2283"
+    depends_on:
+      - redis
+      - database
+    restart: unless-stopped
+    mem_limit: 3g
+    healthcheck:
+      disable: false
+
+  immich-machine-learning:
+    container_name: immich_machine_learning
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}-openvino
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      - MACHINE_LEARNING_MODEL_TTL=120
+      - MACHINE_LEARNING_MAX_BATCH_SIZE__OCR=1
+      - MACHINE_LEARNING_MODEL_ARENA=false
+      - MACHINE_LEARNING_REQUEST_THREADS=2
+      - MACHINE_LEARNING_MODEL_INTRA_OP_THREADS=2
+      - MACHINE_LEARNING_MODEL_INTER_OP_THREADS=1
+    volumes:
+      - /srv/media/immich/model-cache:/cache
+    env_file:
+      - .env
+    restart: unless-stopped
+    mem_limit: 5g
+    healthcheck:
+      disable: false
+
+  redis:
+    container_name: immich_redis
+    image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+    restart: unless-stopped
+    mem_limit: 256m
+
+  database:
+    container_name: immich_postgres
+    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_DB: ${DB_DATABASE_NAME}
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    volumes:
+      - /srv/media/immich/postgres:/var/lib/postgresql/data
+    shm_size: 256mb
+    restart: unless-stopped
+    mem_limit: 1g
+    healthcheck:
+      disable: false
+
+  aria2-ariang:
+    container_name: aria2_ariang
+    image: hurlenko/aria2-ariang:latest
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Prague
+      - ARIA2RPCPORT=6880
+    ports:
+      - "6880:8080"
+    volumes:
+      - /srv/media/aria2/conf:/aria2/conf
+      - /srv/media/aria2/downloads:/aria2/data
+      - /mnt/mourek/Filmy/--__Netridene__--:/downloads/Filmy-netridene
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  kinolab:
+    build: ./kinolab
+    image: kinolab:local
+    container_name: kinolab
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "6890:6890"
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - /srv/media/kinolab:/app
+      - /srv/media/ai-video:/models
+      - /mnt/mourek/Videa-nestrihana:/media/Videa-nestrihana
+      - /mnt/mourek/Filmy:/media/Filmy
+      - /mnt/mourek/Videa:/media/Videa
+      - /home/wwwenda/.gemini/antigravity-cli/brain/2b84456a-b4be-4aff-aefc-6188d9010752/.system_generated/logs/transcript.jsonl:/ai-data/transcript.jsonl:ro
+      - /home/wwwenda/OPEN-SOURCE-REMASTER-NASTROJE.md:/ai-data/tools.md:ro
+      - /srv/media/kinolab/notes:/notes
+    mem_limit: 3840m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:6890/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

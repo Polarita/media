@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly check for ArtCraft updates (Ed25519 signed catalog)
+
+[Timer]
+OnCalendar=Mon *-*-* 05:30:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

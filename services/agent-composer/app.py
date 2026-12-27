@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -407,7 +408,7 @@ def _try_ace_step(cue: MusicCue, dur: float) -> Optional[np.ndarray]:
         "seed": None,
     }
     try:
-        with httpx.Client(timeout=httpx.Timeout(240.0, connect=2.5)) as c:
+        with httpx.Client(timeout=httpx.Timeout(720.0, connect=4.0)) as c:
             r = c.post(f"{ACE_STEP_URL}/generate", headers=headers, json=payload)
             if r.status_code == 200 and len(r.content) > 10000:
                 with tempfile.TemporaryDirectory(dir="/tmp") as td:
@@ -456,7 +457,7 @@ def tool_compose_thematic_score(
 
     lib_profiles = _get_library_profiles()
     lib_by_name = {t["name"]: Path(t["path"]) for t in lib_profiles if t.get("path")}
-    ace_online = _check_ace_step_health(timeout_s=1.2).get("online", False) if backend in ("auto", "ace_step") else False
+    ace_online = _check_ace_step_health(timeout_s=2.5).get("online", False) if backend in ("auto", "ace_step") else False
 
     segments: list[np.ndarray] = []
     used_backends: list[dict[str, Any]] = []
@@ -471,11 +472,27 @@ def tool_compose_thematic_score(
         seg_audio: Optional[np.ndarray] = None
         used = "synth"
 
-        if backend in ("auto", "ace_step") and ace_online:
-            ace_raw = _try_ace_step(cue, seg_dur)
-            if ace_raw is not None:
-                seg_audio = _fit_and_shape_audio(ace_raw, seg_n, cue.energy, cue.dialogue_density, sr=sr)
+        cache_dir = dst.parent / "cues"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = hashlib.sha1(
+            f"{cue.prompt}|{cue.negative_prompt}|{round(seg_dur,1)}|{cue.bpm}|{cue.key_signature}".encode("utf-8")
+        ).hexdigest()[:8]
+        cue_cache_wav = cache_dir / f"cue_{cue.index:02d}_{cache_key}.wav"
+
+        if backend in ("auto", "ace_step"):
+            if cue_cache_wav.is_file() and cue_cache_wav.stat().st_size > 10000:
+                cached = _load_audio_48k_stereo(cue_cache_wav)
+                seg_audio = _fit_and_shape_audio(cached, seg_n, cue.energy, cue.dialogue_density, sr=sr)
                 used = "ace_step_1_5"
+            elif ace_online:
+                ace_raw = _try_ace_step(cue, seg_dur)
+                if ace_raw is not None:
+                    try:
+                        sf.write(str(cue_cache_wav), ace_raw, sr, subtype="PCM_16")
+                    except Exception:
+                        pass
+                    seg_audio = _fit_and_shape_audio(ace_raw, seg_n, cue.energy, cue.dialogue_density, sr=sr)
+                    used = "ace_step_1_5"
 
         if seg_audio is None and backend in ("auto", "library") and lib_by_name:
             tname = cue.preferred_track if (cue.preferred_track in lib_by_name) else next(iter(lib_by_name.keys()))
@@ -626,7 +643,7 @@ app.include_router(mcp.router())
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    ace = _check_ace_step_health(timeout_s=0.8)
+    ace = _check_ace_step_health(timeout_s=2.0)
     return {
         "status": "ok",
         "service": "kinolab-composer",

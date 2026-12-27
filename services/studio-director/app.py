@@ -508,7 +508,7 @@ def api_compose_audio(pid: str, req: ComposeAudioReq = ComposeAudioReq()) -> dic
                     "backend": req.backend,
                     "target_duration_s": dur,
                 },
-                timeout=360.0,
+                timeout=1800.0,
             )
         elif req.mode == "beat_cut":
             lib = MCP_AGENTS["composer"].call_tool("list_music_library", {}, timeout=15.0)
@@ -655,7 +655,7 @@ def api_transcribe(pid: str, req: TranscribeReq = TranscribeReq()) -> dict[str, 
         res = MCP_AGENTS["translator"].call_tool(
             "transcribe_audio",
             {"project_id": pid, "input_path": proj.input_path, "language": req.language, "model_size": req.model_size, "out_srt_path": srt_path},
-            timeout=600.0,
+            timeout=1800.0,
         )
     except MCPClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))

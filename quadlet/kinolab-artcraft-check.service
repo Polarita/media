@@ -1,0 +1,9 @@
+[Unit]
+Description=KinoLab Studio 2027 — Weekly Signed ArtCraft Update Check (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/bin/bash -lc "/srv/kinolab-studio/scripts/update-artcraft.sh --check | tee /srv/kinolab-studio/notes/artcraft-update-status.txt"
