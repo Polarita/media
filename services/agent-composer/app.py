@@ -391,7 +391,12 @@ def _synth_cue_audio(duration_s: float, cue: MusicCue, sr: int = 48000) -> np.nd
     return stereo
 
 
-def _try_ace_step(cue: MusicCue, dur: float) -> Optional[np.ndarray]:
+def _try_ace_step(
+    cue: MusicCue,
+    dur: float,
+    prompt_override: Optional[str] = None,
+    seed: Optional[int] = None,
+) -> Optional[np.ndarray]:
     if not ACE_STEP_URL:
         return None
     headers = {"Content-Type": "application/json"}
@@ -399,13 +404,13 @@ def _try_ace_step(cue: MusicCue, dur: float) -> Optional[np.ndarray]:
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     payload = {
-        "prompt": cue.prompt,
+        "prompt": prompt_override or cue.prompt,
         "negative_prompt": cue.negative_prompt,
         "duration_s": round(max(4.0, min(180.0, dur)), 2),
         "bpm": int(cue.bpm),
         "key": cue.key_signature,
         "instrumental": True,
-        "seed": None,
+        "seed": seed,
     }
     try:
         with httpx.Client(timeout=httpx.Timeout(720.0, connect=4.0)) as c:
@@ -418,6 +423,86 @@ def _try_ace_step(cue: MusicCue, dur: float) -> Optional[np.ndarray]:
     except Exception:
         return None
     return None
+
+
+def _plan_ace_variations(cue: MusicCue, seg_dur: float) -> list[dict[str, Any]]:
+    """Splits long chapters (> 120s) into 2-3 cohesive musical variations instead of repeating one loop."""
+    if seg_dur <= 120.0:
+        return [{"idx": None, "dur": seg_dur, "prompt": cue.prompt, "seed": None}]
+    n_vars = 2 if seg_dur <= 240.0 else 3
+    labels = ["main theme", "gentle melodic variation", "warm evolving reprise"]
+    var_dur = round(min(90.0, seg_dur / n_vars + 2.0), 2)
+    out = []
+    for vi in range(n_vars):
+        out.append({
+            "idx": vi,
+            "dur": var_dur,
+            "prompt": f"{cue.prompt}, {labels[vi % len(labels)]}",
+            "seed": 1000 + int(cue.index) * 10 + vi,
+        })
+    return out
+
+
+def _crossfade_concat(chunks: list[np.ndarray], xfade_n: int) -> np.ndarray:
+    if not chunks:
+        return np.zeros((0, 2), dtype=np.float32)
+    if len(chunks) == 1:
+        return chunks[0]
+    total_len = sum(len(c) for c in chunks)
+    mix = np.zeros((total_len + xfade_n, 2), dtype=np.float32)
+    pos = 0
+    for idx, ch in enumerate(chunks):
+        if idx == 0:
+            mix[:len(ch)] = ch
+            pos = len(ch)
+        else:
+            ov = min(xfade_n, pos, len(ch))
+            if ov > 0:
+                ang = np.linspace(0.0, np.pi * 0.5, ov, dtype=np.float32)[:, None]
+                mix[pos - ov:pos] = mix[pos - ov:pos] * np.cos(ang) + ch[:ov] * np.sin(ang)
+                tail = ch[ov:]
+            else:
+                tail = ch
+            mix[pos:pos + len(tail)] = tail
+            pos += len(tail)
+    return mix[:pos]
+
+
+def _generate_ace_cue_with_variations(
+    cue: MusicCue,
+    seg_dur: float,
+    cache_dir: Path,
+    ace_online: bool,
+    sr: int = 48000,
+) -> Optional[np.ndarray]:
+    plan = _plan_ace_variations(cue, seg_dur)
+    chunks: list[np.ndarray] = []
+    for item in plan:
+        if item["idx"] is None:
+            ck = hashlib.sha1(
+                f"{cue.prompt}|{cue.negative_prompt}|{round(seg_dur,1)}|{cue.bpm}|{cue.key_signature}".encode("utf-8")
+            ).hexdigest()[:8]
+            wav_p = cache_dir / f"cue_{cue.index:02d}_{ck}.wav"
+        else:
+            ck = hashlib.sha1(
+                f"{item['prompt']}|{cue.negative_prompt}|{round(item['dur'],1)}|{cue.bpm}|{cue.key_signature}|{item['seed']}".encode("utf-8")
+            ).hexdigest()[:8]
+            wav_p = cache_dir / f"cue_{cue.index:02d}_v{item['idx']}_{ck}.wav"
+
+        if wav_p.is_file() and wav_p.stat().st_size > 10000:
+            chunks.append(_load_audio_48k_stereo(wav_p))
+            continue
+        if not ace_online:
+            return None
+        raw = _try_ace_step(cue, float(item["dur"]), prompt_override=item["prompt"], seed=item["seed"])
+        if raw is None:
+            return None
+        try:
+            sf.write(str(wav_p), raw, sr, subtype="PCM_16")
+        except Exception:
+            pass
+        chunks.append(raw)
+    return _crossfade_concat(chunks, int(sr * 2.0))
 
 
 @mcp.register(
@@ -474,25 +559,11 @@ def tool_compose_thematic_score(
 
         cache_dir = dst.parent / "cues"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = hashlib.sha1(
-            f"{cue.prompt}|{cue.negative_prompt}|{round(seg_dur,1)}|{cue.bpm}|{cue.key_signature}".encode("utf-8")
-        ).hexdigest()[:8]
-        cue_cache_wav = cache_dir / f"cue_{cue.index:02d}_{cache_key}.wav"
-
         if backend in ("auto", "ace_step"):
-            if cue_cache_wav.is_file() and cue_cache_wav.stat().st_size > 10000:
-                cached = _load_audio_48k_stereo(cue_cache_wav)
-                seg_audio = _fit_and_shape_audio(cached, seg_n, cue.energy, cue.dialogue_density, sr=sr)
+            ace_raw = _generate_ace_cue_with_variations(cue, seg_dur, cache_dir, ace_online=ace_online, sr=sr)
+            if ace_raw is not None:
+                seg_audio = _fit_and_shape_audio(ace_raw, seg_n, cue.energy, cue.dialogue_density, sr=sr)
                 used = "ace_step_1_5"
-            elif ace_online:
-                ace_raw = _try_ace_step(cue, seg_dur)
-                if ace_raw is not None:
-                    try:
-                        sf.write(str(cue_cache_wav), ace_raw, sr, subtype="PCM_16")
-                    except Exception:
-                        pass
-                    seg_audio = _fit_and_shape_audio(ace_raw, seg_n, cue.energy, cue.dialogue_density, sr=sr)
-                    used = "ace_step_1_5"
 
         if seg_audio is None and backend in ("auto", "library") and lib_by_name:
             tname = cue.preferred_track if (cue.preferred_track in lib_by_name) else next(iter(lib_by_name.keys()))

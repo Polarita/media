@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from director_agent import generate_director_script
+from queue_manager import StudioQueueManager
 from studio_core.mcp_client import MCPClient, MCPClientError
 from studio_core.otio_builder import build_otio_timeline
 from studio_core.schemas import (
@@ -569,6 +570,7 @@ class VoiceSubsReq(BaseModel):
     narration_text: str = ""
     voice: str = "cs_CZ-jirka-medium"
     verify_whisper: bool = True
+    model_size: str = "small"
     target_duration_s: Optional[float] = None
 
 
@@ -598,7 +600,7 @@ def api_produce_voice_subtitles(pid: str, req: VoiceSubsReq) -> dict[str, Any]:
         if req.verify_whisper:
             stt_res = MCP_AGENTS["translator"].call_tool(
                 "transcribe_audio",
-                {"project_id": pid, "input_path": nar_path, "language": "cs", "model_size": "tiny", "out_srt_path": srt_cs_path},
+                {"project_id": pid, "input_path": nar_path, "language": "cs", "model_size": req.model_size, "out_srt_path": srt_cs_path},
                 timeout=240.0,
             )
             out["stt"] = stt_res
@@ -642,7 +644,7 @@ def api_produce_voice_subtitles(pid: str, req: VoiceSubsReq) -> dict[str, Any]:
 
 class TranscribeReq(BaseModel):
     language: str = "cs"
-    model_size: str = "tiny"
+    model_size: str = "small"
 
 
 @app.post("/api/projects/{pid}/transcribe")
@@ -850,3 +852,179 @@ def api_publish_jellyfin(pid: str, req: PublishJellyfinReq = PublishJellyfinReq(
     except MCPClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     return {"publish": res, "project": proj.model_dump()}
+
+
+@app.get("/api/projects/{pid}/restore-status")
+def api_restore_status(pid: str) -> dict[str, Any]:
+    proj = _load_project(pid)
+    jid = proj.active_restore_job_id
+    try:
+        all_res = MCP_AGENTS["restorer"].call_tool("job_status", {}, timeout=20.0)
+        jobs = list(all_res.get("jobs") or [])
+    except MCPClientError as exc:
+        return {"job": None, "all_jobs": [], "error": str(exc)[:200]}
+    cur = next((j for j in jobs if j.get("id") == jid), None) if jid else None
+    if cur is None and jobs:
+        cur = next((j for j in jobs if j.get("input_path") == proj.input_path), None)
+    return {"job": cur, "all_jobs": jobs[:12]}
+
+
+@app.post("/api/projects/{pid}/resume-restore")
+def api_resume_restore(pid: str) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.active_restore_job_id:
+        raise HTTPException(status_code=400, detail="Projekt nema zadnou aktivni ulohu k obnoveni.")
+    try:
+        res = MCP_AGENTS["restorer"].call_tool("resume_job", {"job_id": proj.active_restore_job_id}, timeout=60.0)
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"job": res.get("job"), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{pid}/cancel-restore")
+def api_cancel_restore(pid: str) -> dict[str, Any]:
+    proj = _load_project(pid)
+    if not proj.active_restore_job_id:
+        raise HTTPException(status_code=400, detail="Projekt nema zadnou aktivni ulohu ke zruseni.")
+    try:
+        res = MCP_AGENTS["restorer"].call_tool("cancel_job", {"job_id": proj.active_restore_job_id}, timeout=30.0)
+    except MCPClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"ok": bool(res.get("ok")), "project": proj.model_dump()}
+
+
+def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) -> None:
+    pid = item["project_id"]
+    mode = item["mode"]
+
+    def _check_cancel() -> None:
+        if is_cancelled_cb():
+            raise RuntimeError("Zruseno uzivatelem")
+
+    if mode == "prepare_proxy":
+        update_cb("Analyzuji scény (CV/VLM)…", 10)
+        api_analyze_project(pid, AnalyzeReq(auto_script=True))
+        _check_cancel()
+
+        update_cb("Renderuji titulky (Remotion 4)…", 28)
+        api_render_titles(pid, RenderTitlesReq(resolution="720p"))
+        _check_cancel()
+
+        update_cb("Sestavuji hudební scénář…", 45)
+        api_plan_music(pid, PlanMusicReq())
+        _check_cancel()
+
+        update_cb("Skládám hudbu a mixuji (-14 LUFS)…", 62)
+        api_compose_audio(pid, ComposeAudioReq(mode="thematic", backend="auto", target_duration_s=43.5))
+        _check_cancel()
+
+        update_cb("Kompiluji 480p Proxy náhled…", 80)
+        api_build_proxy(pid, BuildProxyReq(max_video_s=30.0))
+        _check_cancel()
+
+        update_cb("Generuji plakát a fanart (PhotoCraft)…", 92)
+        api_generate_artwork(pid, ArtworkReq())
+        return
+
+    # full_autopilot
+    proj = _load_project(pid)
+    if not proj.analysis or not proj.script:
+        update_cb("Analyzuji scény…", 5)
+        api_analyze_project(pid, AnalyzeReq(auto_script=True))
+        proj = _load_project(pid)
+    _check_cancel()
+
+    if not proj.assets.restored_mp4 or not Path(proj.assets.restored_mp4).is_file():
+        update_cb("Spouštím AI remaster obrazu…", 10)
+        if not proj.active_restore_job_id:
+            api_start_restore(pid, StartRestoreReq(backend="auto", chunk_frames=100))
+            proj = _load_project(pid)
+        jid = proj.active_restore_job_id
+        while True:
+            _check_cancel()
+            st = MCP_AGENTS["restorer"].call_tool("job_status", {"job_id": jid}, timeout=20.0)
+            job = st.get("job") or {}
+            jstatus = str(job.get("status") or "")
+            pct = float(job.get("progress") or 0.0)
+            stage_txt = str(job.get("stage") or jstatus)
+            update_cb(f"AI Remaster: {stage_txt}", 10.0 + pct * 0.55)
+            if jstatus == "done":
+                break
+            if jstatus in ("error", "failed", "cancelled"):
+                raise RuntimeError(f"Remaster skoncil stavem {jstatus}: {job.get('error')}")
+            time.sleep(10.0)
+
+    _check_cancel()
+    update_cb("Skládám plný tematický soundtrack…", 68)
+    api_plan_music(pid, PlanMusicReq())
+    api_compose_audio(pid, ComposeAudioReq(mode="thematic", backend="auto"))
+    _check_cancel()
+
+    update_cb("Renderuji 1080p titulky a Master…", 80)
+    api_render_titles(pid, RenderTitlesReq(resolution="1080p"))
+    api_build_master(pid)
+    _check_cancel()
+
+    proj = _load_project(pid)
+    if not proj.assets.poster_jpg or not Path(proj.assets.poster_jpg).is_file():
+        update_cb("Generuji PhotoCraft plakát a fanart…", 90)
+        api_generate_artwork(pid, ArtworkReq())
+
+    update_cb("Publikuji do Jellyfinu…", 95)
+    api_publish_jellyfin(pid, PublishJellyfinReq(artwork_only=False))
+
+
+QUEUE_MGR = StudioQueueManager(PROJECTS_DIR / "_queue.json", _run_queue_item)
+
+
+def _slug_from_path(raw: str) -> str:
+    import re
+    stem = Path(raw).stem.lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", stem).strip("-")
+    slug = slug[:52] if slug else "film"
+    if len(slug) < 2:
+        slug = f"film-{slug}"
+    return f"{slug}-studio"
+
+
+class QueueEnqueueReq(BaseModel):
+    project_ids: list[str] = []
+    input_paths: list[str] = []
+    mode: str = "prepare_proxy"  # prepare_proxy | full_autopilot
+    style: str = "retro8mm"
+
+
+@app.get("/api/queue")
+def api_get_queue() -> dict[str, Any]:
+    return {"items": QUEUE_MGR.list_items()}
+
+
+@app.post("/api/queue/enqueue")
+def api_queue_enqueue(req: QueueEnqueueReq) -> dict[str, Any]:
+    enqueued: list[dict[str, Any]] = []
+    for pid in req.project_ids:
+        _load_project(pid)
+        enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode))
+    for raw_p in req.input_paths:
+        src = _safe_media_path(raw_p)
+        if not src.is_file():
+            continue
+        pid = validate_project_id(_slug_from_path(str(src)))
+        if not _manifest_path(pid).is_file():
+            _save_project(ProjectManifest(project_id=pid, name=src.stem, input_path=str(src)))
+        enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode))
+    return {"enqueued": enqueued, "items": QUEUE_MGR.list_items()}
+
+
+@app.post("/api/queue/{item_id}/cancel")
+def api_queue_cancel(item_id: str) -> dict[str, Any]:
+    res = QUEUE_MGR.cancel(item_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Polozka fronty nenalezena.")
+    return {"item": res, "items": QUEUE_MGR.list_items()}
+
+
+@app.delete("/api/queue/clear-done")
+def api_queue_clear_done() -> dict[str, Any]:
+    removed = QUEUE_MGR.clear_done()
+    return {"removed": removed, "items": QUEUE_MGR.list_items()}

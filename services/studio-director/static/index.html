@@ -70,8 +70,17 @@
           <option value="modern">Moderní (čistý dokument)</option>
         </select>
         <div class="row">
-          <button onclick="createAndAnalyze()">Vytvořit projekt &amp; Analyzovat scény</button>
+          <button onclick="createAndAnalyze()">Vytvořit projekt &amp; Analyzovat</button>
+          <button class="sec" onclick="enqueueSelectedFiles()">📦 Do noční fronty (Proxy)</button>
         </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;">
+          <h2 style="margin:0">🚀 Noční fronta (Batch)</h2>
+          <button class="sec" style="padding:4px 8px;font-size:11px" onclick="clearDoneQueue()">Vyčistit</button>
+        </div>
+        <div id="queueList" class="small">Fronta je prázdná.</div>
       </div>
 
       <div class="card">
@@ -97,8 +106,22 @@
             <a id="otioLink" href="#" style="color:var(--info);font-size:13px;display:none">⬇ Stáhnout .otio</a>
           </div>
           <div class="row">
-            <button class="sec" onclick="startRestore()">✨ Spustit AI remaster obrazu (wendyho-pc ↔ fulnek)</button>
-            <button class="sec" onclick="buildMaster()">🏆 Vyexportovat finální 1080p Master</button>
+            <button class="sec" onclick="startRestore()">✨ Spustit AI remaster obrazu</button>
+            <button class="sec" onclick="buildMaster()">🏆 Vyexportovat 1080p Master</button>
+            <button onclick="enqueueAutopilot()">🚀 Autopilot (1080p → Jellyfin)</button>
+          </div>
+          <div id="restorePanel" style="display:none;margin-top:10px;padding:10px;background:#0d1117;border:1px solid var(--border);border-radius:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
+              <b id="restoreStatusText">Remaster</b>
+              <span class="small" id="restoreDetailText"></span>
+            </div>
+            <div style="height:10px;background:#21262d;border-radius:999px;overflow:hidden;margin:8px 0;">
+              <div id="restoreBar" style="height:100%;width:0%;background:var(--accent);transition:width .3s;"></div>
+            </div>
+            <div class="row" style="margin-top:4px;">
+              <button class="sec" style="padding:5px 10px;font-size:12px" onclick="resumeRestore()">▶ Pokračovat</button>
+              <button class="sec" style="padding:5px 10px;font-size:12px" onclick="cancelRestore()">⏹ Zrušit</button>
+            </div>
           </div>
         </div>
 
@@ -113,7 +136,9 @@
           <input id="scIntroSub" />
           <label>Podtitul závěrečných titulků</label>
           <input id="scEndSub" />
-          <div class="row"><button class="sec" onclick="saveScript()">💾 Uložit scénář</button></div>
+          <label style="margin-top:12px">Kapitoly (přejmenování / mezititulek)</label>
+          <div id="chaptersEditor" style="display:grid;gap:6px;"></div>
+          <div class="row"><button class="sec" onclick="saveScript()">💾 Uložit scénář a kapitoly</button></div>
         </div>
 
         <div id="titlesCard" class="card" style="display:none">
@@ -177,6 +202,8 @@
 <script>
 let selectedPath = null;
 let currentProject = null;
+const batchSelected = new Set();
+let restorePollTimer = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -220,7 +247,12 @@ async function loadDir(dir) {
   for (const e of d.entries) {
     const div = document.createElement('div');
     div.className = 'bitem' + (e.path === selectedPath ? ' active' : '');
-    div.innerHTML = `<span>${e.type==='dir'?'📁':'🎞'} ${esc(e.name)}</span>`;
+    if (e.type === 'file') {
+      const checked = batchSelected.has(e.path) ? 'checked' : '';
+      div.innerHTML = `<span style="display:flex;align-items:center;gap:6px;"><input type="checkbox" style="width:auto" ${checked} onclick="event.stopPropagation(); toggleBatchFile('${esc(e.path).replace(/'/g, "\\'")}', this.checked)" />🎞 ${esc(e.name)}</span>`;
+    } else {
+      div.innerHTML = `<span>📁 ${esc(e.name)}</span>`;
+    }
     div.onclick = () => {
       if (e.type === 'dir') loadDir(e.path);
       else {
@@ -262,7 +294,9 @@ function openProject(p) {
     document.getElementById('scYear').value = p.script.year || '';
     document.getElementById('scIntroSub').value = p.script.intro?.subtitle || '';
     document.getElementById('scEndSub').value = p.script.end_credits?.subtitle || '';
+    renderChaptersEditor(p.script.chapters || []);
   }
+  pollRestoreStatus();
   const ol = document.getElementById('otioLink');
   if (p.assets?.latest_otio) { ol.href = `/api/projects/${p.project_id}/otio`; ol.style.display = 'inline'; } else ol.style.display = 'none';
 
@@ -329,7 +363,7 @@ function openProject(p) {
   const sg = document.getElementById('scenesGrid');
   sg.innerHTML = '';
   for (const sc of (a?.scenes || [])) {
-    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span><b>#${sc.index+1}</b><div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma}${sc.faces_count ? ` · ${sc.faces_count}👤` : ''})</div>${sc.visual_caption ? `<div class="small" style="margin-top:3px;color:#c9d1d9">${esc(sc.visual_caption)}</div>` : ''}</div></div>`;
+    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span><b>#${sc.index+1}</b><div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma}${sc.faces_count ? ` · ${sc.faces_count}👤` : ''})</div>${sc.visual_caption ? `<div class="small" style="margin-top:3px;color:#c9d1d9">${esc(sc.visual_caption)}</div>` : ''}${sc.keyframe_relpath ? `<button class="sec" style="margin-top:5px;padding:3px 7px;font-size:11px;width:100%" onclick="useSceneForPoster('${esc(sc.keyframe_relpath)}')">🖼 Použít pro plakát</button>` : ''}</div></div>`;
   }
   loadProjects();
 }
@@ -367,6 +401,14 @@ async function saveScript() {
   sc.intro.subtitle = document.getElementById('scIntroSub').value;
   sc.end_credits.style = sc.style;
   sc.end_credits.subtitle = document.getElementById('scEndSub').value;
+  for (const ch of (sc.chapters || [])) {
+    const ti = document.querySelector(`[data-ch-title="${ch.index}"]`);
+    const su = document.querySelector(`[data-ch-sub="${ch.index}"]`);
+    const ic = document.querySelector(`[data-ch-card="${ch.index}"]`);
+    if (ti) ch.title = ti.value;
+    if (su) ch.subtitle = su.value;
+    if (ic) ch.insert_card = !!ic.checked;
+  }
   const res = await api(`/api/projects/${currentProject.project_id}/script`, {method:'PUT', body: JSON.stringify(sc)});
   openProject(res.project); log('Scénář uložen.');
 }
@@ -542,8 +584,126 @@ async function publishJellyfin() {
   } catch (e) { log('Chyba publikace do Jellyfinu: ' + e.message); alert(e.message); }
 }
 
-loadAgents(); loadDir(); loadProjects();
+
+function toggleBatchFile(path, on) {
+  if (on) batchSelected.add(path); else batchSelected.delete(path);
+}
+
+function renderChaptersEditor(chapters) {
+  const el = document.getElementById('chaptersEditor');
+  if (!el) return;
+  if (!chapters.length) { el.innerHTML = '<div class="small">Žádné kapitoly.</div>'; return; }
+  el.innerHTML = chapters.map(ch => `
+    <div style="display:grid;grid-template-columns:1fr 1fr 110px;gap:6px;align-items:center;background:#0d1117;padding:6px 8px;border:1px solid var(--border);border-radius:6px;">
+      <input data-ch-title="${ch.index}" value="${esc(ch.title)}" placeholder="Název kapitoly ${ch.index}" />
+      <input data-ch-sub="${ch.index}" value="${esc(ch.subtitle || '')}" placeholder="Podtitul" />
+      <label style="margin:0;display:flex;align-items:center;gap:4px;font-size:11px;color:var(--text);">
+        <input data-ch-card="${ch.index}" type="checkbox" style="width:auto" ${ch.insert_card ? 'checked' : ''} /> Mezititulek
+      </label>
+    </div>`).join('');
+}
+
+async function useSceneForPoster(relpath) {
+  if (!currentProject) return;
+  const full = `/studio/projects/${currentProject.project_id}/${relpath}`;
+  try {
+    log(`Generuji plakát ze scény ${relpath} (PhotoCraft)…`);
+    const res = await api(`/api/projects/${currentProject.project_id}/generate-artwork`, {method:'POST', body: JSON.stringify({keyframe_path: full})});
+    log('Plakát i fanart aktualizovány.');
+    openProject(res.project);
+  } catch (e) { log('Chyba plakátu: ' + e.message); alert(e.message); }
+}
+
+async function pollRestoreStatus() {
+  if (!currentProject) return;
+  const panel = document.getElementById('restorePanel');
+  try {
+    const d = await api(`/api/projects/${currentProject.project_id}/restore-status`);
+    const j = d.job;
+    if (!j) { panel.style.display = 'none'; return; }
+    panel.style.display = 'block';
+    const pct = Number(j.progress || 0);
+    document.getElementById('restoreBar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    document.getElementById('restoreStatusText').textContent = `Remaster ${j.id} · ${j.status} (${pct.toFixed(1)} %)`;
+    document.getElementById('restoreDetailText').textContent = `${j.stage || ''} · ${j.backend || 'auto'}${j.done_frames != null ? ` · ${j.done_frames}/${j.total_frames || '?'} sn.` : ''}`;
+    if (restorePollTimer) { clearTimeout(restorePollTimer); restorePollTimer = null; }
+    if (j.status === 'running' || j.status === 'queued') {
+      restorePollTimer = setTimeout(pollRestoreStatus, 5000);
+    }
+  } catch (_) {}
+}
+
+async function resumeRestore() {
+  if (!currentProject) return;
+  try {
+    const res = await api(`/api/projects/${currentProject.project_id}/resume-restore`, {method:'POST'});
+    log('Remaster obnoven: ' + (res.job?.id || ''));
+    pollRestoreStatus();
+  } catch (e) { log('Chyba obnovení: ' + e.message); alert(e.message); }
+}
+
+async function cancelRestore() {
+  if (!currentProject) return;
+  try {
+    await api(`/api/projects/${currentProject.project_id}/cancel-restore`, {method:'POST'});
+    log('Remaster zrušen (hotové checkpointy zachovány).');
+    pollRestoreStatus();
+  } catch (e) { log('Chyba zrušení: ' + e.message); alert(e.message); }
+}
+
+async function loadQueue() {
+  try {
+    const d = await api('/api/queue');
+    const el = document.getElementById('queueList');
+    const items = d.items || [];
+    if (!items.length) { el.innerHTML = 'Fronta je prázdná.'; return; }
+    el.innerHTML = items.map(it => `
+      <div style="background:#0d1117;border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin-bottom:6px;">
+        <div style="display:flex;justify-content:space-between;gap:6px;">
+          <b>${esc(it.project_id)}</b>
+          <span>${esc(it.status)} (${Number(it.progress_pct||0).toFixed(0)}%)</span>
+        </div>
+        <div class="small">${esc(it.mode)} · ${esc(it.stage || '')}${it.error ? ' · '+esc(it.error) : ''}</div>
+        ${(it.status==='queued'||it.status==='running') ? `<button class="sec" style="margin-top:4px;padding:2px 6px;font-size:11px" onclick="cancelQueueItem('${esc(it.id)}')">Zrušit</button>` : ''}
+      </div>`).join('');
+  } catch (_) {}
+}
+
+async function enqueueSelectedFiles() {
+  const paths = [...batchSelected];
+  if (!paths.length && selectedPath) paths.push(selectedPath);
+  if (!paths.length) { alert('Zaškrtni jeden nebo více filmů v seznamu.'); return; }
+  try {
+    const style = document.getElementById('newStyle').value;
+    await api('/api/queue/enqueue', {method:'POST', body: JSON.stringify({input_paths: paths, mode:'prepare_proxy', style})});
+    log(`Přidáno do noční fronty: ${paths.length} film(ů).`);
+    batchSelected.clear();
+    loadQueue();
+  } catch (e) { log('Chyba fronty: ' + e.message); alert(e.message); }
+}
+
+async function enqueueAutopilot() {
+  if (!currentProject) return;
+  try {
+    await api('/api/queue/enqueue', {method:'POST', body: JSON.stringify({project_ids: [currentProject.project_id], mode:'full_autopilot'})});
+    log(`Autopilot spuštěn ve frontě pro ${currentProject.project_id}.`);
+    loadQueue();
+  } catch (e) { log('Chyba Autopilota: ' + e.message); alert(e.message); }
+}
+
+async function cancelQueueItem(id) {
+  await api(`/api/queue/${id}/cancel`, {method:'POST'});
+  loadQueue();
+}
+
+async function clearDoneQueue() {
+  await api('/api/queue/clear-done', {method:'DELETE'});
+  loadQueue();
+}
+
+loadAgents(); loadDir(); loadProjects(); loadQueue();
 setInterval(loadAgents, 15000);
+setInterval(loadQueue, 8000);
 </script>
 </body>
 </html>

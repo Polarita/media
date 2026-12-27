@@ -66,7 +66,7 @@ def _write_srt(segments: list[dict[str, Any]], path: Path) -> None:
             "project_id": {"type": "string"},
             "input_path": {"type": "string"},
             "language": {"type": "string", "default": "cs"},
-            "model_size": {"type": "string", "default": "tiny"},
+            "model_size": {"type": "string", "default": "small"},
             "out_srt_path": {"type": "string"},
         },
         "required": ["project_id", "input_path"],
@@ -76,17 +76,18 @@ def tool_transcribe_audio(
     project_id: str,
     input_path: str,
     language: str = "cs",
-    model_size: str = "tiny",
+    model_size: str = "small",
     out_srt_path: Optional[str] = None,
 ) -> dict[str, Any]:
     src = _safe_path(input_path)
     if not src.is_file():
         raise FileNotFoundError(f"Soubor nenalezen: {src}")
     WHISPER_DIR.mkdir(parents=True, exist_ok=True)
-    if model_size not in _WHISPER_CACHE:
+    active_size = model_size
+    if active_size not in _WHISPER_CACHE:
         try:
-            _WHISPER_CACHE[model_size] = WhisperModel(
-                model_size,
+            _WHISPER_CACHE[active_size] = WhisperModel(
+                active_size,
                 device="cpu",
                 compute_type="int8",
                 cpu_threads=4,
@@ -94,14 +95,24 @@ def tool_transcribe_audio(
                 local_files_only=True,
             )
         except Exception:
-            _WHISPER_CACHE[model_size] = WhisperModel(
-                model_size,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=4,
-                download_root=str(WHISPER_DIR),
-            )
-    model = _WHISPER_CACHE[model_size]
+            if active_size != "tiny":
+                try:
+                    _WHISPER_CACHE["tiny"] = WhisperModel(
+                        "tiny", device="cpu", compute_type="int8", cpu_threads=4,
+                        download_root=str(WHISPER_DIR), local_files_only=True,
+                    )
+                    active_size = "tiny"
+                except Exception:
+                    _WHISPER_CACHE[active_size] = WhisperModel(
+                        active_size, device="cpu", compute_type="int8", cpu_threads=4,
+                        download_root=str(WHISPER_DIR),
+                    )
+            else:
+                _WHISPER_CACHE[active_size] = WhisperModel(
+                    active_size, device="cpu", compute_type="int8", cpu_threads=4,
+                    download_root=str(WHISPER_DIR),
+                )
+    model = _WHISPER_CACHE[active_size]
     # Decode via ffmpeg to 16kHz mono float32 PCM (avoids PyAV metadata_errors API break)
     import numpy as np
     pcm = subprocess.run(
@@ -122,7 +133,7 @@ def tool_transcribe_audio(
     return {
         "language": info.language,
         "duration_s": round(float(info.duration), 3),
-        "model_size": model_size,
+        "model_size": active_size,
         "segments": segments,
         "srt_path": srt_out,
     }
@@ -234,4 +245,8 @@ app.include_router(mcp.router())
 @app.get("/health")
 def health() -> dict[str, Any]:
     voices = [p.stem for p in sorted(PIPER_DIR.glob("*.onnx"))] if PIPER_DIR.is_dir() else []
-    return {"status": "ok", "service": "kinolab-translator", "tools": list(mcp.tools.keys()), "piper_voices": voices}
+    wmodels = sorted(
+        p.name.replace("models--Systran--faster-whisper-", "")
+        for p in WHISPER_DIR.glob("models--Systran--faster-whisper-*")
+    ) if WHISPER_DIR.is_dir() else []
+    return {"status": "ok", "service": "kinolab-translator", "tools": list(mcp.tools.keys()), "piper_voices": voices, "whisper_models": wmodels}

@@ -12,6 +12,7 @@ COPY services/studio-director/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY services/studio-director/director_agent.py /app/director_agent.py
+COPY services/studio-director/queue_manager.py /app/queue_manager.py
 COPY services/studio-director/app.py /app/app.py
 COPY services/studio-director/static /app/static
 
