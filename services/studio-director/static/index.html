@@ -61,6 +61,8 @@
         <h2>🎞 Vybrat zdrojový film</h2>
         <div id="curDir" class="small" style="margin-bottom:6px">/</div>
         <div id="browser" style="max-height:240px; overflow:auto;"></div>
+        <div id="folderScanBox" style="display:none;margin-top:8px;padding:8px;background:#0d1117;border:1px solid var(--border);border-radius:8px;max-height:190px;overflow:auto;"></div>
+        <div id="selectionInfo" class="small" style="margin-top:6px;color:#79c0ff;"></div>
         <label>ID projektu (slug)</label>
         <input id="newPid" placeholder="napr. 1991-mejdan-studio" />
         <label>Styl titulků</label>
@@ -122,6 +124,22 @@
               <button class="sec" style="padding:5px 10px;font-size:12px" onclick="resumeRestore()">▶ Pokračovat</button>
               <button class="sec" style="padding:5px 10px;font-size:12px" onclick="cancelRestore()">⏹ Zrušit</button>
             </div>
+          </div>
+        </div>
+
+        <div id="aiDecisionCard" class="card" style="display:none;border-color:#304a68;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <h2 style="margin:0">🤖 Rozhodnutí AI Režiséra</h2>
+            <span id="aiModeBadge" class="badge ok"></span>
+          </div>
+          <div id="aiReasonText" class="small" style="color:#c9d1d9;margin-bottom:8px;"></div>
+          <div class="row" style="margin-top:0;gap:14px;">
+            <label style="margin:0;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text);">
+              <input id="scNeedsRemaster" type="checkbox" style="width:auto" /> Vyžadovat AI remaster obrazu
+            </label>
+            <label style="margin:0;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text);">
+              <input id="scUwCorrection" type="checkbox" style="width:auto" /> Podvodní korekce barev (jen na podvodních scénách)
+            </label>
           </div>
         </div>
 
@@ -201,9 +219,128 @@
 
 <script>
 let selectedPath = null;
+let selectedType = 'file'; // 'file' | 'folder'
+let scannedFolder = null;
+const folderCheckedClips = new Set();
 let currentProject = null;
 const batchSelected = new Set();
 let restorePollTimer = null;
+
+function slugifyName(name) {
+  return String(name || '')
+    .replace(/\.(mp4|mkv|avi|mov|m4v|ts|mts|m2ts|vob|wmv|mpg|mpeg|webm)$/i, '')
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+    .slice(0, 52) + '-studio';
+}
+
+function fmtBytes(b) {
+  const n = Number(b || 0);
+  if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GiB';
+  if (n >= 1048576) return (n / 1048576).toFixed(0) + ' MiB';
+  return Math.round(n / 1024) + ' KiB';
+}
+
+function updateSelectionInfo() {
+  const el = document.getElementById('selectionInfo');
+  if (!el) return;
+  if (selectedType === 'folder' && scannedFolder) {
+    const cnt = folderCheckedClips.size;
+    el.textContent = `Vybrána složka: ${scannedFolder.name} (${cnt}/${scannedFolder.total_clips} záběrů${scannedFolder.is_dvd ? ', DVD' : ''} · chronologicky podle AI)`;
+  } else if (batchSelected.size >= 2) {
+    el.textContent = `Vybráno ${batchSelected.size} položek (do fronty nebo jako 1 film).`;
+  } else if (selectedPath) {
+    el.textContent = `Vybrán soubor: ${selectedPath.split('/').pop()}`;
+  } else {
+    el.textContent = '';
+  }
+}
+
+function renderFolderScanBox() {
+  const box = document.getElementById('folderScanBox');
+  if (!box) return;
+  if (selectedType !== 'folder' || !scannedFolder) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  const bySub = new Map();
+  for (const c of (scannedFolder.clips || [])) {
+    const key = c.subdir || '(hlavní složka)';
+    if (!bySub.has(key)) bySub.set(key, []);
+    bySub.get(key).push(c);
+  }
+  let html = `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;font-size:12px;">
+    <b>📁 ${esc(scannedFolder.name)} · ${folderCheckedClips.size}/${scannedFolder.total_clips} klipů (${fmtBytes(scannedFolder.total_bytes)})</b>
+    <span style="display:flex;gap:4px;">
+      <button class="sec" style="padding:2px 6px;font-size:10px" onclick="setAllFolderClips(true)">Vše</button>
+      <button class="sec" style="padding:2px 6px;font-size:10px" onclick="setAllFolderClips(false)">Nic</button>
+    </span>
+  </div>
+  <div class="small" style="margin-bottom:6px;">Řazení: automaticky chronologicky podle času pořízení (AI).</div>`;
+  for (const [sub, items] of bySub.entries()) {
+    const safeSub = esc(sub).replace(/'/g, "\\'");
+    html += `<div style="margin:5px 0 3px;font-size:11px;color:#8b949e;display:flex;justify-content:space-between;">
+      <span>📂 ${esc(sub)} (${items.length})</span>
+      <span><a href="#" style="color:#58a6ff;font-size:10px" onclick="event.preventDefault(); toggleSubdirClips('${safeSub}', true)">vše</a> / <a href="#" style="color:#8b949e;font-size:10px" onclick="event.preventDefault(); toggleSubdirClips('${safeSub}', false)">nic</a></span>
+    </div>`;
+    for (const c of items) {
+      const checked = folderCheckedClips.has(c.path) ? 'checked' : '';
+      const safeP = esc(c.path).replace(/'/g, "\\'");
+      html += `<label style="display:flex;align-items:center;gap:5px;margin:1px 0;font-size:11px;color:var(--text);cursor:pointer;">
+        <input type="checkbox" style="width:auto" ${checked} onchange="toggleFolderClip('${safeP}', this.checked)" />
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.relpath)}">${esc(c.name)}</span>
+        <span class="small" style="margin-left:auto">${fmtBytes(c.size)}</span>
+      </label>`;
+    }
+  }
+  box.innerHTML = html;
+  box.style.display = 'block';
+  updateSelectionInfo();
+}
+
+function toggleFolderClip(path, on) {
+  if (on) folderCheckedClips.add(path); else folderCheckedClips.delete(path);
+  renderFolderScanBox();
+}
+
+function setAllFolderClips(on) {
+  folderCheckedClips.clear();
+  if (on && scannedFolder) {
+    for (const c of (scannedFolder.clips || [])) folderCheckedClips.add(c.path);
+  }
+  renderFolderScanBox();
+}
+
+function toggleSubdirClips(subName, on) {
+  if (!scannedFolder) return;
+  for (const c of (scannedFolder.clips || [])) {
+    const key = c.subdir || '(hlavní složka)';
+    if (key === subName) {
+      if (on) folderCheckedClips.add(c.path); else folderCheckedClips.delete(c.path);
+    }
+  }
+  renderFolderScanBox();
+}
+
+async function selectFolder(folderPath) {
+  try {
+    log(`Skenuji složku včetně podsložek: ${folderPath}…`);
+    const d = await api('/api/files/scan-folder?dir=' + encodeURIComponent(folderPath));
+    selectedPath = d.dir;
+    selectedType = 'folder';
+    scannedFolder = d;
+    folderCheckedClips.clear();
+    for (const c of (d.clips || [])) folderCheckedClips.add(c.path);
+    document.getElementById('newPid').value = d.suggested_pid || slugifyName(d.name);
+    renderFolderScanBox();
+    log(`Nalezeno ${d.total_clips} záběrů${d.is_dvd ? ' (DVD VIDEO_TS)' : ''} v ${d.subdirs.length} složkách.`);
+  } catch (e) {
+    log('Chyba skenování složky: ' + e.message);
+    alert(e.message);
+  }
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -244,20 +381,37 @@ async function loadDir(dir) {
     up.className = 'bitem'; up.textContent = '⬆ ..';
     up.onclick = () => loadDir(d.parent); b.appendChild(up);
   }
+  if (d.can_select_folder) {
+    const selCur = document.createElement('div');
+    selCur.className = 'bitem';
+    selCur.style.cssText = 'background:#17324d;border:1px solid #388bfd;color:#e6edf3;font-weight:600;margin-bottom:4px;';
+    selCur.textContent = `🎬 Použít celou tuto složku + podsložky jako 1 film${d.has_video_ts ? ' (DVD)' : ''}`;
+    selCur.onclick = () => selectFolder(d.dir);
+    b.appendChild(selCur);
+  }
   for (const e of d.entries) {
     const div = document.createElement('div');
     div.className = 'bitem' + (e.path === selectedPath ? ' active' : '');
+    const safeP = esc(e.path).replace(/'/g, "\\'");
     if (e.type === 'file') {
       const checked = batchSelected.has(e.path) ? 'checked' : '';
-      div.innerHTML = `<span style="display:flex;align-items:center;gap:6px;"><input type="checkbox" style="width:auto" ${checked} onclick="event.stopPropagation(); toggleBatchFile('${esc(e.path).replace(/'/g, "\\'")}', this.checked)" />🎞 ${esc(e.name)}</span>`;
-    } else {
+      div.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;"><input type="checkbox" style="width:auto" ${checked} onclick="event.stopPropagation(); toggleBatchFile('${safeP}', this.checked)" /><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🎞 ${esc(e.name)}</span></span>`;
+    } else if (e.is_root) {
       div.innerHTML = `<span>📁 ${esc(e.name)}</span>`;
+    } else {
+      const checked = batchSelected.has(e.path) ? 'checked' : '';
+      div.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;"><input type="checkbox" style="width:auto" ${checked} onclick="event.stopPropagation(); toggleBatchFile('${safeP}', this.checked)" /><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📁 ${esc(e.name)}${e.has_video_ts ? ' <span class="small">(DVD)</span>' : ''}</span></span><button class="sec" style="padding:2px 6px;font-size:10px;white-space:nowrap;" onclick="event.stopPropagation(); selectFolder('${safeP}')">🎬 Vybrat</button>`;
     }
     div.onclick = () => {
       if (e.type === 'dir') loadDir(e.path);
       else {
         selectedPath = e.path;
-        document.getElementById('newPid').value = e.name.replace(/\.[^.]+$/, '').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') + '-studio';
+        selectedType = 'file';
+        scannedFolder = null;
+        folderCheckedClips.clear();
+        renderFolderScanBox();
+        document.getElementById('newPid').value = slugifyName(e.name);
+        updateSelectionInfo();
         loadDir(d.dir);
       }
     };
@@ -285,16 +439,33 @@ function openProject(p) {
   document.getElementById('workspace').style.display = 'block';
   document.getElementById('wsTitle').textContent = `🎬 ${p.name} (${p.project_id})`;
   const a = p.analysis;
+  const clipInfo = (p.source_clips && p.source_clips.length > 1)
+    ? ` · ${p.source_clips.length} klipů${p.is_dvd_vob ? ' (DVD)' : ''} z ${p.source_dir || ''}`
+    : '';
   document.getElementById('wsMeta').textContent = a
-    ? `${p.input_path} · ${a.width}×${a.height} @ ${a.fps} fps · ${a.duration_s} s · ${(a.scenes || []).length} scén · crop ${JSON.stringify(a.crop)}`
-    : p.input_path;
+    ? `${p.input_path} · ${a.width}×${a.height} @ ${a.fps} fps · ${a.duration_s} s · ${(a.scenes || []).length} scén${a.underwater_scenes_count ? ` · 🤿 ${a.underwater_scenes_count}` : ''}${clipInfo} · crop ${JSON.stringify(a.crop)}`
+    : `${p.input_path}${clipInfo}`;
+  const aiCard = document.getElementById('aiDecisionCard');
   if (p.script) {
     document.getElementById('scTitle').value = p.script.title || '';
     document.getElementById('scStyle').value = p.script.style || 'retro8mm';
     document.getElementById('scYear').value = p.script.year || '';
     document.getElementById('scIntroSub').value = p.script.intro?.subtitle || '';
     document.getElementById('scEndSub').value = p.script.end_credits?.subtitle || '';
+    document.getElementById('scNeedsRemaster').checked = p.script.needs_ai_remaster !== false;
+    document.getElementById('scUwCorrection').checked = !!p.script.underwater_correction;
+    const modeMap = {
+      archival_restore: '✨ Plný AI Remaster obrazu',
+      underwater_grade: '🤿 Podvodní korekce barev (bez těžkého remasteru)',
+      digital_modern: '🎥 Moderní digitální režim (bez těžkého remasteru)',
+    };
+    const tm = p.script.treatment_mode || 'archival_restore';
+    document.getElementById('aiModeBadge').textContent = modeMap[tm] || tm;
+    document.getElementById('aiReasonText').textContent = p.script.treatment_reason || '';
+    aiCard.style.display = 'block';
     renderChaptersEditor(p.script.chapters || []);
+  } else {
+    aiCard.style.display = 'none';
   }
   pollRestoreStatus();
   const ol = document.getElementById('otioLink');
@@ -363,21 +534,39 @@ function openProject(p) {
   const sg = document.getElementById('scenesGrid');
   sg.innerHTML = '';
   for (const sc of (a?.scenes || [])) {
-    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span><b>#${sc.index+1}</b><div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma}${sc.faces_count ? ` · ${sc.faces_count}👤` : ''})</div>${sc.visual_caption ? `<div class="small" style="margin-top:3px;color:#c9d1d9">${esc(sc.visual_caption)}</div>` : ''}${sc.keyframe_relpath ? `<button class="sec" style="margin-top:5px;padding:3px 7px;font-size:11px;width:100%" onclick="useSceneForPoster('${esc(sc.keyframe_relpath)}')">🖼 Použít pro plakát</button>` : ''}</div></div>`;
+    const uwTag = sc.is_underwater ? `<span class="tag" style="background:#0d419d;color:#79c0ff;margin-left:3px;">🤿 Pod vodou</span>` : '';
+    const subTag = sc.source_subdir ? `<div class="small" style="color:#d2a8ff;">📂 ${esc(sc.source_subdir)}</div>` : '';
+    const clipTag = sc.source_clip_name ? `<div class="small" style="color:#8b949e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(sc.source_clip_name)}">${esc(sc.source_clip_name)}</div>` : '';
+    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span>${uwTag} <b>#${sc.index+1}</b>${subTag}${clipTag}<div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma}${sc.faces_count ? ` · ${sc.faces_count}👤` : ''})</div>${sc.visual_caption ? `<div class="small" style="margin-top:3px;color:#c9d1d9">${esc(sc.visual_caption)}</div>` : ''}${sc.keyframe_relpath ? `<button class="sec" style="margin-top:5px;padding:3px 7px;font-size:11px;width:100%" onclick="useSceneForPoster('${esc(sc.keyframe_relpath)}')">🖼 Použít pro plakát</button>` : ''}</div></div>`;
   }
   loadProjects();
 }
 
 async function createAndAnalyze() {
-  if (!selectedPath) { alert('Nejprve vyber film.'); return; }
   const pid = document.getElementById('newPid').value.trim();
   const style = document.getElementById('newStyle').value;
+  let body = null;
+  if (selectedType === 'folder' && scannedFolder) {
+    const clips = [...folderCheckedClips];
+    if (!clips.length) { alert('Vyber alespoň jeden záběr ze složky.'); return; }
+    body = {project_id: pid || scannedFolder.suggested_pid, name: scannedFolder.name, source_dir: scannedFolder.dir, source_clips: clips, sort_mode: 'chronological', style};
+  } else if (batchSelected.size >= 2) {
+    const arr = [...batchSelected];
+    body = {project_id: pid, name: pid, source_clips: arr, sort_mode: 'chronological', style};
+  } else if (selectedPath) {
+    body = {project_id: pid, name: pid, input_path: selectedPath, sort_mode: 'chronological', style};
+  } else {
+    alert('Nejprve vyber film nebo celou složku (tlačítko 🎬 Vybrat).');
+    return;
+  }
   try {
-    log(`Vytvářím projekt ${pid}…`);
-    await api('/api/projects', {method:'POST', body: JSON.stringify({project_id: pid, name: pid, input_path: selectedPath, style})});
-    log(`Spouštím analýzu scén (agent-editor)…`);
-    const res = await api(`/api/projects/${pid}/analyze`, {method:'POST', body: JSON.stringify({style, auto_script: true})});
-    log(`Analýza hotova: ${res.project.analysis.scenes.length} scén.`);
+    log(`Vytvářím projekt ${body.project_id}…`);
+    await api('/api/projects', {method:'POST', body: JSON.stringify(body)});
+    log(`Spojuji záběry chronologicky a spouštím AI analýzu (může chvíli trvat)…`);
+    const res = await api(`/api/projects/${body.project_id}/analyze`, {method:'POST', body: JSON.stringify({style, auto_script: true})});
+    const m = res.ingest?.method ? ` [${res.ingest.method}]` : '';
+    log(`Analýza hotova${m}: ${res.project.analysis.scenes.length} scén.`);
+    batchSelected.clear();
     openProject(res.project);
   } catch (e) { log('Chyba: ' + e.message); alert(e.message); }
 }
@@ -401,6 +590,8 @@ async function saveScript() {
   sc.intro.subtitle = document.getElementById('scIntroSub').value;
   sc.end_credits.style = sc.style;
   sc.end_credits.subtitle = document.getElementById('scEndSub').value;
+  sc.needs_ai_remaster = !!document.getElementById('scNeedsRemaster').checked;
+  sc.underwater_correction = !!document.getElementById('scUwCorrection').checked;
   for (const ch of (sc.chapters || [])) {
     const ti = document.querySelector(`[data-ch-title="${ch.index}"]`);
     const su = document.querySelector(`[data-ch-sub="${ch.index}"]`);
@@ -587,6 +778,7 @@ async function publishJellyfin() {
 
 function toggleBatchFile(path, on) {
   if (on) batchSelected.add(path); else batchSelected.delete(path);
+  updateSelectionInfo();
 }
 
 function renderChaptersEditor(chapters) {

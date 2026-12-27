@@ -32,6 +32,10 @@ class SceneInfo(BaseModel):
     faces_count: int = 0
     warmth: float = 0.0
     motion_score: float = 0.0
+    is_underwater: bool = False
+    underwater_strength: float = 0.0
+    source_subdir: str = ""
+    source_clip_name: str = ""
 
 
 class VideoAnalysis(BaseModel):
@@ -41,6 +45,9 @@ class VideoAnalysis(BaseModel):
     height: int
     fps: float
     has_audio: bool = False
+    codec_name: str = ""
+    field_order: str = ""
+    underwater_scenes_count: int = 0
     crop: list[int] = Field(default_factory=lambda: [0, 0, 0, 0])
     scenes: list[SceneInfo] = Field(default_factory=list)
     analyzed_at: float = Field(default_factory=time.time)
@@ -161,6 +168,10 @@ class DirectorScript(BaseModel):
     fade_duration_s: float = Field(default=0.75, ge=0.0, le=2.5)
     audio_mode: str = "music_cc"
     restore_params: RestoreParams = Field(default_factory=RestoreParams)
+    treatment_mode: Literal["archival_restore", "underwater_grade", "digital_modern"] = "archival_restore"
+    needs_ai_remaster: bool = True
+    underwater_correction: bool = False
+    treatment_reason: str = ""
     updated_at: float = Field(default_factory=time.time)
 
 
@@ -204,6 +215,11 @@ class ProjectManifest(BaseModel):
     project_id: str
     name: str
     input_path: str
+    source_dir: Optional[str] = None
+    source_clips: list[str] = Field(default_factory=list)
+    clip_boundaries: list[dict[str, Any]] = Field(default_factory=list)
+    is_dvd_vob: bool = False
+    sort_mode: str = "chronological"
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
     analysis: Optional[VideoAnalysis] = None

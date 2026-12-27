@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -31,7 +32,8 @@ ALLOWED_MEDIA_ROOTS = [
     Path("/media/Filmy").resolve(),
     Path("/media/Videa").resolve(),
 ]
-VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".wmv", ".mpg", ".mpeg"}
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".mts", ".m2ts", ".vob", ".wmv", ".mpg", ".mpeg", ".webm"}
+DVD_VOB_RE = re.compile(r"^VTS_\d+_[1-9]\d*\.VOB$", re.IGNORECASE)
 
 MCP_AGENTS = {
     "editor": MCPClient(os.environ.get("EDITOR_URL", "http://kinolab-editor:8000"), timeout=180.0),
@@ -82,7 +84,14 @@ def _safe_media_path(raw: str) -> Path:
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse("/app/static/index.html")
+    return FileResponse(
+        "/app/static/index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.get("/api/health")
@@ -105,13 +114,68 @@ def api_agents() -> dict[str, Any]:
     return {"agents": out}
 
 
+def _natural_key(name: str) -> list[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+
+
+def _slug_from_name(raw: str) -> str:
+    stem = Path(raw).stem.lower() if ("." in Path(raw).name and Path(raw).suffix.lower() in VIDEO_EXTS) else Path(raw).name.lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", stem).strip("-")
+    slug = slug[:52] if slug else "film"
+    if len(slug) < 2:
+        slug = f"film-{slug}"
+    return f"{slug}-studio"
+
+
+def _discover_folder_clips_recursive(folder: Path) -> tuple[list[Path], bool, dict[str, int]]:
+    """Recursively collect playable clips (skipping hidden files and DVD menu VOBs)."""
+    vob_clips: list[Path] = []
+    regular_clips: list[Path] = []
+    subdir_counts: dict[str, int] = {}
+
+    for root_s, dirs, files in os.walk(str(folder)):
+        dirs[:] = sorted([d for d in dirs if not d.startswith(".") and not d.startswith("_kinolab_")], key=_natural_key)
+        root_p = Path(root_s)
+        in_video_ts = root_p.name.upper() == "VIDEO_TS"
+        for fn in sorted(files, key=_natural_key):
+            if fn.startswith(".") or fn.startswith("_kinolab_"):
+                continue
+            fp = root_p / fn
+            suf = fp.suffix.lower()
+            if suf not in VIDEO_EXTS:
+                continue
+            if suf == ".vob":
+                if not DVD_VOB_RE.match(fn):
+                    continue
+                if in_video_ts:
+                    vob_clips.append(fp)
+                    continue
+            regular_clips.append(fp)
+
+    # Pure DVD folder if it contains VIDEO_TS VOBs and no regular clips outside VIDEO_TS
+    if vob_clips and not regular_clips:
+        vob_clips.sort(key=lambda p: (str(p.parent.relative_to(folder)) if p.parent != folder else "", _natural_key(p.name)))
+        for p in vob_clips:
+            rel_d = str(p.parent.relative_to(folder)).replace("\\", "/") if p.parent != folder else "."
+            subdir_counts[rel_d] = subdir_counts.get(rel_d, 0) + 1
+        return vob_clips, True, subdir_counts
+
+    all_clips = regular_clips + vob_clips
+    all_clips.sort(key=lambda p: (str(p.parent.relative_to(folder)).replace("\\", "/") if p.parent != folder else "", _natural_key(p.name)))
+    for p in all_clips:
+        rel_d = str(p.parent.relative_to(folder)).replace("\\", "/") if p.parent != folder else "."
+        subdir_counts[rel_d] = subdir_counts.get(rel_d, 0) + 1
+    return all_clips, False, subdir_counts
+
+
 @app.get("/api/files")
 def api_files(dir: Optional[str] = Query(default=None)) -> dict[str, Any]:
     if not dir:
         return {
             "dir": "/",
             "parent": None,
-            "entries": [{"name": r.name, "path": str(r), "type": "dir"} for r in ALLOWED_MEDIA_ROOTS if r.exists()],
+            "can_select_folder": False,
+            "entries": [{"name": r.name, "path": str(r), "type": "dir", "is_root": True} for r in ALLOWED_MEDIA_ROOTS if r.exists()],
         }
     target = _safe_media_path(dir)
     if not target.is_dir():
@@ -120,14 +184,64 @@ def api_files(dir: Optional[str] = Query(default=None)) -> dict[str, Any]:
     if target not in ALLOWED_MEDIA_ROOTS:
         parent = str(target.parent)
     entries = []
-    for item in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
-        if item.name.startswith(".") or item.name.startswith("_kinolab_ckpt_"):
+    direct_videos = 0
+    for item in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), _natural_key(x.name))):
+        if item.name.startswith(".") or item.name.startswith("_kinolab_"):
             continue
         if item.is_dir():
-            entries.append({"name": item.name, "path": str(item), "type": "dir"})
+            has_vts = (item / "VIDEO_TS").is_dir()
+            entries.append({"name": item.name, "path": str(item), "type": "dir", "has_video_ts": has_vts})
         elif item.suffix.lower() in VIDEO_EXTS:
+            if item.suffix.lower() == ".vob" and not DVD_VOB_RE.match(item.name):
+                continue
+            direct_videos += 1
             entries.append({"name": item.name, "path": str(item), "type": "file", "size": item.stat().st_size})
-    return {"dir": str(target), "parent": parent, "entries": entries}
+    return {
+        "dir": str(target),
+        "parent": parent,
+        "can_select_folder": target not in ALLOWED_MEDIA_ROOTS,
+        "direct_video_count": direct_videos,
+        "has_video_ts": (target / "VIDEO_TS").is_dir(),
+        "entries": entries,
+    }
+
+
+@app.get("/api/files/scan-folder")
+def api_scan_folder(dir: str = Query(...)) -> dict[str, Any]:
+    target = _safe_media_path(dir)
+    if not target.is_dir():
+        raise HTTPException(status_code=404, detail="Slozka nenalezena")
+    clips, is_dvd, subdir_counts = _discover_folder_clips_recursive(target)
+    total_bytes = 0
+    clips_out = []
+    for fp in clips:
+        try:
+            st = fp.stat()
+            sz = st.st_size
+            mt = st.st_mtime
+        except OSError:
+            sz, mt = 0, 0.0
+        total_bytes += sz
+        rel = str(fp.relative_to(target)).replace("\\", "/")
+        rel_d = str(fp.parent.relative_to(target)).replace("\\", "/") if fp.parent != target else "."
+        clips_out.append({
+            "path": str(fp),
+            "relpath": rel,
+            "name": fp.name,
+            "subdir": "" if rel_d == "." else rel_d,
+            "size": sz,
+            "mtime": mt,
+        })
+    return {
+        "dir": str(target),
+        "name": target.name,
+        "suggested_pid": _slug_from_name(target.name),
+        "total_clips": len(clips_out),
+        "is_dvd": is_dvd,
+        "total_bytes": total_bytes,
+        "subdirs": [{"subdir": k, "count": v} for k, v in subdir_counts.items()],
+        "clips": clips_out,
+    }
 
 
 @app.get("/api/projects")
@@ -143,18 +257,89 @@ def api_list_projects() -> dict[str, Any]:
 
 class CreateProjectReq(BaseModel):
     project_id: str
-    name: str
-    input_path: str
+    name: str = ""
+    input_path: Optional[str] = None
+    source_dir: Optional[str] = None
+    source_clips: list[str] = []
+    sort_mode: str = "chronological"
     style: str = "retro8mm"
+
+
+def _init_project_manifest(
+    pid: str,
+    name: str = "",
+    input_path: Optional[str] = None,
+    source_dir: Optional[str] = None,
+    source_clips: Optional[list[str]] = None,
+    sort_mode: str = "chronological",
+) -> ProjectManifest:
+    pid = validate_project_id(pid)
+    explicit_clips = [str(_safe_media_path(c)) for c in (source_clips or [])]
+    for cp in explicit_clips:
+        if not Path(cp).is_file():
+            raise HTTPException(status_code=404, detail=f"Klip nenalezen: {cp}")
+
+    is_dvd = False
+    src_dir_resolved: Optional[str] = None
+    clips: list[str] = []
+
+    if explicit_clips:
+        clips = explicit_clips
+        if source_dir:
+            sd = _safe_media_path(source_dir)
+            src_dir_resolved = str(sd)
+        else:
+            parents = [Path(c).parent for c in clips]
+            src_dir_resolved = str(Path(os.path.commonpath([str(p) for p in parents])))
+        is_dvd = all(Path(c).suffix.lower() == ".vob" for c in clips)
+        proj_name = name.strip() or (Path(src_dir_resolved).name if len(clips) > 1 else Path(clips[0]).stem)
+    elif source_dir or (input_path and _safe_media_path(input_path).is_dir()):
+        folder = _safe_media_path(source_dir or input_path or "")
+        if not folder.is_dir():
+            raise HTTPException(status_code=404, detail=f"Slozka nenalezena: {folder}")
+        found, is_dvd, _ = _discover_folder_clips_recursive(folder)
+        if not found:
+            raise HTTPException(status_code=400, detail=f"Ve slozce (ani podslozkach) nebyly nalezeny zadne video soubory: {folder}")
+        clips = [str(p) for p in found]
+        src_dir_resolved = str(folder)
+        proj_name = name.strip() or folder.name
+    elif input_path:
+        src = _safe_media_path(input_path)
+        if not src.is_file():
+            raise HTTPException(status_code=404, detail=f"Video nenalezeno: {src}")
+        clips = [str(src)]
+        src_dir_resolved = str(src.parent)
+        is_dvd = src.suffix.lower() == ".vob"
+        proj_name = name.strip() or src.stem
+    else:
+        raise HTTPException(status_code=400, detail="Zadej input_path, source_dir nebo source_clips.")
+
+    if len(clips) >= 2 or is_dvd:
+        eff_input = str(PROJECTS_DIR / pid / "work" / "assembled_source.mp4")
+    else:
+        eff_input = clips[0]
+
+    return ProjectManifest(
+        project_id=pid,
+        name=proj_name,
+        input_path=eff_input,
+        source_dir=src_dir_resolved,
+        source_clips=clips,
+        is_dvd_vob=is_dvd,
+        sort_mode="chronological" if sort_mode == "chronological" else "folder",
+    )
 
 
 @app.post("/api/projects")
 def api_create_project(req: CreateProjectReq) -> dict[str, Any]:
-    pid = validate_project_id(req.project_id)
-    src = _safe_media_path(req.input_path)
-    if not src.is_file():
-        raise HTTPException(status_code=404, detail=f"Video nenalezeno: {src}")
-    proj = ProjectManifest(project_id=pid, name=req.name.strip() or pid, input_path=str(src))
+    proj = _init_project_manifest(
+        pid=req.project_id,
+        name=req.name,
+        input_path=req.input_path,
+        source_dir=req.source_dir,
+        source_clips=req.source_clips,
+        sort_mode=req.sort_mode,
+    )
     _save_project(proj)
     return {"project": proj.model_dump()}
 
@@ -169,30 +354,56 @@ class AnalyzeReq(BaseModel):
     threshold: float = 28.0
     style: str = "retro8mm"
     auto_script: bool = True
+    reassemble: bool = False
 
 
 @app.post("/api/projects/{pid}/analyze")
 def api_analyze_project(pid: str, req: AnalyzeReq = AnalyzeReq()) -> dict[str, Any]:
     proj = _load_project(pid)
+    ingest_info: Optional[dict[str, Any]] = None
+
+    if len(proj.source_clips) >= 2 or proj.is_dvd_vob:
+        assembled = Path(proj.input_path)
+        if req.reassemble or not assembled.is_file() or assembled.stat().st_size < 1024:
+            try:
+                ingest_info = MCP_AGENTS["editor"].call_tool(
+                    "ingest_clips",
+                    {
+                        "project_id": pid,
+                        "clip_paths": proj.source_clips,
+                        "output_path": proj.input_path,
+                        "is_dvd_vob": proj.is_dvd_vob,
+                        "sort_chronological": (proj.sort_mode == "chronological"),
+                        "source_root": proj.source_dir,
+                    },
+                    timeout=1800.0,
+                )
+            except MCPClientError as exc:
+                raise HTTPException(status_code=502, detail=f"Chyba spojeni klipu: {exc}")
+            proj.clip_boundaries = [] if proj.is_dvd_vob else list(ingest_info.get("clip_boundaries") or [])
+            if ingest_info.get("ordered_clips"):
+                proj.source_clips = list(ingest_info["ordered_clips"])
+            _save_project(proj)
+
+    analyze_params: dict[str, Any] = {
+        "project_id": pid,
+        "input_path": proj.input_path,
+        "max_scenes": req.max_scenes,
+        "threshold": req.threshold,
+    }
+    if (not proj.is_dvd_vob) and len(proj.clip_boundaries) >= 2:
+        analyze_params["clip_boundaries"] = proj.clip_boundaries
+
     try:
-        res = MCP_AGENTS["editor"].call_tool(
-            "analyze_video",
-            {
-                "project_id": pid,
-                "input_path": proj.input_path,
-                "max_scenes": req.max_scenes,
-                "threshold": req.threshold,
-            },
-            timeout=240.0,
-        )
+        res = MCP_AGENTS["editor"].call_tool("analyze_video", analyze_params, timeout=300.0)
     except MCPClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     analysis = VideoAnalysis.model_validate(res)
     proj.analysis = analysis
     if req.auto_script or proj.script is None:
-        proj.script = generate_director_script(analysis, style=req.style)
+        proj.script = generate_director_script(analysis, style=req.style, source_name=proj.name)
     _save_project(proj)
-    return {"project": proj.model_dump()}
+    return {"project": proj.model_dump(), "ingest": ingest_info}
 
 
 @app.put("/api/projects/{pid}/script")
@@ -307,6 +518,7 @@ def api_build_proxy(pid: str, req: BuildProxyReq = BuildProxyReq()) -> dict[str,
         fps=proj.analysis.fps or 25.0,
         assets=proj.assets,
         output_otio_path=otio_path,
+        scenes=proj.analysis.scenes,
     )
     proj.assets.otio_version = ver
     proj.assets.latest_otio = str(otio_path)
@@ -352,6 +564,7 @@ def api_build_master(pid: str) -> dict[str, Any]:
         fps=proj.analysis.fps or 25.0,
         assets=proj.assets,
         output_otio_path=otio_path,
+        scenes=proj.analysis.scenes,
     )
     proj.assets.otio_version = ver
     proj.assets.latest_otio = str(otio_path)
@@ -831,7 +1044,7 @@ def api_publish_jellyfin(pid: str, req: PublishJellyfinReq = PublishJellyfinReq(
         if (not req.artwork_only and proj.assets.master_mp4 and Path(proj.assets.master_mp4).is_file())
         else proj.input_path
     )
-    dest_dir = req.dest_dir or str(Path(target_video).parent)
+    dest_dir = req.dest_dir or proj.source_dir or (str(Path(proj.input_path).parent) if str(proj.input_path).startswith("/media/") else "/media/Videa-nestrihana")
     try:
         res = MCP_AGENTS["master"].call_tool(
             "publish_jellyfin",
@@ -934,7 +1147,9 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
         proj = _load_project(pid)
     _check_cancel()
 
-    if not proj.assets.restored_mp4 or not Path(proj.assets.restored_mp4).is_file():
+    if proj.script and not proj.script.needs_ai_remaster:
+        update_cb("Moderní digitální záznam — AI remaster přeskočen (AI rozhodnutí)", 65)
+    elif not proj.assets.restored_mp4 or not Path(proj.assets.restored_mp4).is_file():
         update_cb("Spouštím AI remaster obrazu…", 10)
         if not proj.active_restore_job_id:
             api_start_restore(pid, StartRestoreReq(backend="auto", chunk_frames=100))
@@ -1007,11 +1222,11 @@ def api_queue_enqueue(req: QueueEnqueueReq) -> dict[str, Any]:
         enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode))
     for raw_p in req.input_paths:
         src = _safe_media_path(raw_p)
-        if not src.is_file():
+        if not (src.is_file() or src.is_dir()):
             continue
-        pid = validate_project_id(_slug_from_path(str(src)))
+        pid = validate_project_id(_slug_from_name(src.name))
         if not _manifest_path(pid).is_file():
-            _save_project(ProjectManifest(project_id=pid, name=src.stem, input_path=str(src)))
+            _save_project(_init_project_manifest(pid=pid, name=src.name if src.is_dir() else src.stem, input_path=str(src)))
         enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode))
     return {"enqueued": enqueued, "items": QUEUE_MGR.list_items()}
 

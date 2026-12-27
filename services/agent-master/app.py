@@ -150,13 +150,24 @@ def _compile_timeline(
             dur = max(0.2, float(seg["duration_s"]))
             start = max(0.0, float(seg["start_s"]))
             part = tmp / f"part_{idx:03d}.mp4"
+            uw = float(seg.get("underwater_strength") or 0.0) if seg["role"] == "main" else 0.0
             vf_parts = [
                 f"scale={width}:{height}:force_original_aspect_ratio=decrease",
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black",
                 f"fps={fps:.4f}",
                 "setsar=1",
-                "format=yuv420p",
             ]
+            if uw > 0.05:
+                st_uw = min(0.92, max(0.25, uw))
+                vf_parts.append(
+                    f"colorchannelmixer=rr=1.0:rg={0.28*st_uw:.3f}:rb={0.14*st_uw:.3f}"
+                    f":gg={1.0-0.06*st_uw:.3f}:bb={1.0-0.14*st_uw:.3f}"
+                )
+                vf_parts.append(
+                    f"eq=contrast={1.0+0.10*st_uw:.3f}:saturation={1.0+0.14*st_uw:.3f}"
+                    f":gamma_r={1.0+0.12*st_uw:.3f}:gamma_b={1.0-0.06*st_uw:.3f}"
+                )
+            vf_parts.append("format=yuv420p")
             if fade_s > 0.05 and dur > fade_s * 2.2:
                 vf_parts.append(f"fade=t=in:st=0:d={fade_s:.2f}")
                 vf_parts.append(f"fade=t=out:st={dur - fade_s:.2f}:d={fade_s:.2f}")

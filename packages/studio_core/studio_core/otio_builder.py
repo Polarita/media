@@ -33,6 +33,88 @@ def _make_clip(name: str, media_path: str, start_s: float, dur_s: float, fps: fl
     return clip
 
 
+def _build_underwater_spans(scenes: Optional[list[Any]], video_duration_s: float, enabled: bool) -> list[tuple[float, float, float]]:
+    """Return contiguous (start_s, end_s, underwater_strength) spans covering [0, video_duration_s]."""
+    if not enabled or not scenes:
+        return [(0.0, video_duration_s, 0.0)]
+
+    items: list[tuple[float, float, bool, float]] = []
+    for sc in sorted(scenes, key=lambda x: float(getattr(x, "start_s", 0.0) if not isinstance(x, dict) else x.get("start_s", 0.0))):
+        if isinstance(sc, dict):
+            st = float(sc.get("start_s", 0.0))
+            en = float(sc.get("end_s", st))
+            uw = bool(sc.get("is_underwater", False))
+            uws = float(sc.get("underwater_strength", 0.0) or 0.0)
+        else:
+            st = float(getattr(sc, "start_s", 0.0))
+            en = float(getattr(sc, "end_s", st))
+            uw = bool(getattr(sc, "is_underwater", False))
+            uws = float(getattr(sc, "underwater_strength", 0.0) or 0.0)
+        st = max(0.0, min(video_duration_s, st))
+        en = max(st, min(video_duration_s, en))
+        if en - st <= 0.05:
+            continue
+        if uw and uws <= 0.0:
+            uws = 0.55
+        items.append((st, en, uw, uws if uw else 0.0))
+
+    if not items or not any(it[2] for it in items):
+        return [(0.0, video_duration_s, 0.0)]
+
+    # Group contiguous same-state (underwater vs normal) spans
+    grouped: list[tuple[float, float, bool, list[float]]] = []
+    for st, en, uw, uws in items:
+        if grouped and grouped[-1][2] == uw and st - grouped[-1][1] <= 0.5:
+            g_st, _, g_uw, g_vals = grouped[-1]
+            g_vals.append(uws)
+            grouped[-1] = (g_st, max(grouped[-1][1], en), g_uw, g_vals)
+        else:
+            grouped.append((st, en, uw, [uws]))
+
+    spans: list[tuple[float, float, float]] = []
+    cursor = 0.0
+    for g_st, g_en, g_uw, g_vals in grouped:
+        if g_st - cursor > 0.1:
+            spans.append((cursor, g_st, 0.0))
+        strength = round(max(0.25, min(0.90, sum(g_vals) / len(g_vals))), 3) if g_uw else 0.0
+        spans.append((max(cursor, g_st), g_en, strength))
+        cursor = max(cursor, g_en)
+    if video_duration_s - cursor > 0.1:
+        spans.append((cursor, video_duration_s, 0.0))
+    return spans or [(0.0, video_duration_s, 0.0)]
+
+
+def _append_main_range(
+    v1: otio.schema.Track,
+    a1: otio.schema.Track,
+    video_path: str,
+    seg_start: float,
+    seg_end: float,
+    fps: float,
+    uw_spans: list[tuple[float, float, float]],
+    label_prefix: str,
+) -> float:
+    added = 0.0
+    for idx, (sp_st, sp_en, uws) in enumerate(uw_spans):
+        lo = max(seg_start, sp_st)
+        hi = min(seg_end, sp_en)
+        if hi - lo <= 0.2:
+            continue
+        dur = hi - lo
+        meta: dict[str, Any] = {"role": "main", "underwater_strength": uws}
+        suffix = f"_uw{idx}" if uws > 0.05 else f"_{idx}"
+        clip_name = f"{label_prefix}{suffix}" if len(uw_spans) > 1 else label_prefix
+        v1.append(_make_clip(clip_name, video_path, lo, dur, fps, meta))
+        a1.append(_make_clip(f"Audio_{clip_name}", video_path, lo, dur, fps, {"role": "main_audio"}))
+        added += dur
+    if added <= 0.0 and seg_end - seg_start > 0.2:
+        dur = seg_end - seg_start
+        v1.append(_make_clip(label_prefix, video_path, seg_start, dur, fps, {"role": "main", "underwater_strength": 0.0}))
+        a1.append(_make_clip(f"Audio_{label_prefix}", video_path, seg_start, dur, fps, {"role": "main_audio"}))
+        added = dur
+    return added
+
+
 def build_otio_timeline(
     project_id: str,
     script: DirectorScript,
@@ -41,6 +123,7 @@ def build_otio_timeline(
     fps: float,
     assets: RenderedAssets,
     output_otio_path: str | Path,
+    scenes: Optional[list[Any]] = None,
 ) -> dict[str, Any]:
     """Build a versioned OpenTimelineIO Timeline with V1_Video, V2_Titles, A1_Audio, A2_Music, and chapter markers."""
     tl = otio.schema.Timeline(name=script.title or project_id)
@@ -54,6 +137,7 @@ def build_otio_timeline(
         "source_duration_s": video_duration_s,
         "audio_mode": script.audio_mode,
         "fade_duration_s": script.fade_duration_s,
+        "underwater_correction": bool(getattr(script, "underwater_correction", False)),
     }
 
     v1 = otio.schema.Track(name="V1_Video", kind=otio.schema.TrackKind.Video)
@@ -61,20 +145,23 @@ def build_otio_timeline(
     a1 = otio.schema.Track(name="A1_Audio", kind=otio.schema.TrackKind.Audio)
     a2 = otio.schema.Track(name="A2_Music", kind=otio.schema.TrackKind.Audio)
 
+    uw_enabled = bool(getattr(script, "underwater_correction", False))
+    uw_spans = _build_underwater_spans(scenes, video_duration_s, uw_enabled)
+
     cursor_s = 0.0
     chapters_out: list[dict[str, Any]] = []
 
     # 1) Intro title card
     if script.intro.enabled and assets.intro_mp4:
         d = float(script.intro.duration_s)
-        clip = _make_clip("IntroTitle", assets.intro_mp4, 0.0, d, fps, {"role": "intro", "style": script.intro.style})
+        clip = _make_clip("IntroTitle", assets.intro_mp4, 0.0, d, fps, {"role": "intro", "style": script.intro.style, "underwater_strength": 0.0})
         v1.append(clip)
         v2.append(_make_clip("IntroTitleRef", assets.intro_mp4, 0.0, d, fps, {"role": "intro"}))
         a1.append(otio.schema.Gap(source_range=_range(0.0, d, fps)))
         chapters_out.append({"title": "Úvod", "start_s": round(cursor_s, 3), "end_s": round(cursor_s + d, 3)})
         cursor_s += d
 
-    # 2) Main footage split by chapter cards (if any chapter asks for insert_card)
+    # 2) Main footage split by chapter cards (and underwater spans when enabled)
     sorted_chapters = sorted(script.chapters, key=lambda c: c.start_s)
     inserted_cards = [
         c for c in sorted_chapters
@@ -82,10 +169,7 @@ def build_otio_timeline(
     ]
 
     if not inserted_cards:
-        # Single continuous main clip with chapter markers
-        main_clip = _make_clip("MainFootage", video_path, 0.0, video_duration_s, fps, {"role": "main"})
-        v1.append(main_clip)
-        a1.append(_make_clip("MainAudio", video_path, 0.0, video_duration_s, fps, {"role": "main_audio"}))
+        added = _append_main_range(v1, a1, video_path, 0.0, video_duration_s, fps, uw_spans, "MainFootage")
         if sorted_chapters:
             for ch in sorted_chapters:
                 ch_start = max(0.0, min(video_duration_s, float(ch.start_s)))
@@ -98,34 +182,28 @@ def build_otio_timeline(
                 chapters_out.append({"title": ch.title, "start_s": round(tl_start, 3), "end_s": round(tl_end, 3)})
         else:
             chapters_out.append({"title": script.title or "Film", "start_s": round(cursor_s, 3), "end_s": round(cursor_s + video_duration_s, 3)})
-        cursor_s += video_duration_s
+        cursor_s += added if added > 0 else video_duration_s
     else:
         seg_start = 0.0
         for ch in inserted_cards:
             split_pt = max(seg_start, min(video_duration_s, float(ch.start_s)))
             if split_pt - seg_start > 0.2:
-                seg_dur = split_pt - seg_start
-                v1.append(_make_clip(f"Main_{seg_start:.1f}", video_path, seg_start, seg_dur, fps, {"role": "main"}))
-                a1.append(_make_clip(f"Audio_{seg_start:.1f}", video_path, seg_start, seg_dur, fps, {"role": "main_audio"}))
-                cursor_s += seg_dur
+                cursor_s += _append_main_range(v1, a1, video_path, seg_start, split_pt, fps, uw_spans, f"Main_{seg_start:.1f}")
             card_path = assets.chapter_cards_mp4[str(ch.index)]
             cd = float(ch.card_duration_s)
-            v1.append(_make_clip(f"ChapterCard_{ch.index}", card_path, 0.0, cd, fps, {"role": "chapter_card", "title": ch.title}))
+            v1.append(_make_clip(f"ChapterCard_{ch.index}", card_path, 0.0, cd, fps, {"role": "chapter_card", "title": ch.title, "underwater_strength": 0.0}))
             v2.append(_make_clip(f"ChapterCardRef_{ch.index}", card_path, 0.0, cd, fps, {"role": "chapter_card"}))
             a1.append(otio.schema.Gap(source_range=_range(0.0, cd, fps)))
             chapters_out.append({"title": ch.title, "start_s": round(cursor_s, 3), "end_s": round(cursor_s + cd, 3)})
             cursor_s += cd
             seg_start = split_pt
         if video_duration_s - seg_start > 0.2:
-            tail_dur = video_duration_s - seg_start
-            v1.append(_make_clip("Main_Tail", video_path, seg_start, tail_dur, fps, {"role": "main"}))
-            a1.append(_make_clip("Audio_Tail", video_path, seg_start, tail_dur, fps, {"role": "main_audio"}))
-            cursor_s += tail_dur
+            cursor_s += _append_main_range(v1, a1, video_path, seg_start, video_duration_s, fps, uw_spans, "Main_Tail")
 
     # 3) End credits
     if script.end_credits.enabled and assets.end_credits_mp4:
         d = float(script.end_credits.duration_s)
-        clip = _make_clip("EndCredits", assets.end_credits_mp4, 0.0, d, fps, {"role": "end_credits", "style": script.end_credits.style})
+        clip = _make_clip("EndCredits", assets.end_credits_mp4, 0.0, d, fps, {"role": "end_credits", "style": script.end_credits.style, "underwater_strength": 0.0})
         v1.append(clip)
         v2.append(_make_clip("EndCreditsRef", assets.end_credits_mp4, 0.0, d, fps, {"role": "end_credits"}))
         a1.append(otio.schema.Gap(source_range=_range(0.0, d, fps)))
@@ -151,6 +229,7 @@ def build_otio_timeline(
         "total_duration_s": round(cursor_s, 3),
         "chapters": chapters_out,
         "video_segments": len(v1),
+        "underwater_spans": len([x for x in uw_spans if x[2] > 0.05]),
     }
 
 
@@ -178,6 +257,7 @@ def extract_render_plan(otio_path: str | Path) -> dict[str, Any]:
             "path": url,
             "start_s": round(start_s, 4),
             "duration_s": round(dur_s, 4),
+            "underwater_strength": float(kmeta.get("underwater_strength", 0.0) or 0.0),
         })
 
     return {

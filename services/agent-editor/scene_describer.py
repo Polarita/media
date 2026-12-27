@@ -72,6 +72,21 @@ def _compute_warmth(bgr: np.ndarray, is_bw: bool) -> float:
     return round(max(-40.0, min(40.0, b_shift + 0.35 * a_shift)), 2)
 
 
+def _detect_underwater(bgr: np.ndarray, is_bw: bool) -> tuple[bool, float]:
+    """Detect underwater blue/cyan color cast from red-channel attenuation."""
+    if is_bw:
+        return False, 0.0
+    b_mean = float(np.mean(bgr[:, :, 0]))
+    g_mean = float(np.mean(bgr[:, :, 1]))
+    r_mean = float(np.mean(bgr[:, :, 2]))
+    b_over_r = b_mean / max(1.0, r_mean)
+    g_over_r = g_mean / max(1.0, r_mean)
+    if b_over_r >= 1.55 and g_over_r >= 1.25 and b_mean >= 85.0:
+        strength = round(min(0.92, max(0.30, (b_over_r - 1.35) / 1.9)), 2)
+        return True, strength
+    return False, 0.0
+
+
 def _detect_outdoor_sky(bgr: np.ndarray, is_bw: bool) -> bool:
     if is_bw:
         return False
@@ -162,11 +177,15 @@ def describe_scene(
     faces = _count_faces(gray)
     warmth = _compute_warmth(bgr_mid, is_bw)
     motion = _compute_motion(bgr_prev, bgr_next)
+    is_underwater, underwater_strength = _detect_underwater(bgr_mid, is_bw)
 
     tags: list[str] = ["bw" if is_bw else "color"]
     parts: list[str] = []
 
-    if is_bw:
+    if is_underwater:
+        tags.append("underwater")
+        parts.append("Podvodní záběr s modrozeleným závojem")
+    elif is_bw:
         if brightness < 42:
             tags.append("dark_interior")
             parts.append("Temný černobílý archivní záběr")
@@ -211,7 +230,7 @@ def describe_scene(
         tags.append("calm")
         parts.append("s klidnou kamerou")
 
-    if _detect_outdoor_sky(bgr_mid, is_bw):
+    if (not is_underwater) and _detect_outdoor_sky(bgr_mid, is_bw):
         tags.append("outdoor_sky")
         parts.insert(0, "Venkovní")
     if brightness < 36:
@@ -243,4 +262,6 @@ def describe_scene(
         "faces_count": faces,
         "warmth": warmth,
         "motion_score": motion,
+        "is_underwater": is_underwater,
+        "underwater_strength": underwater_strength,
     }
