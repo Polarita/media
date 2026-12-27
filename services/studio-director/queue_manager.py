@@ -55,13 +55,14 @@ class StudioQueueManager:
         with self._lock:
             return [dict(it) for it in self._items]
 
-    def enqueue(self, project_id: str, mode: str = "prepare_proxy") -> dict[str, Any]:
+    def enqueue(self, project_id: str, mode: str = "prepare_proxy", style: str = "retro8mm") -> dict[str, Any]:
         if mode not in ("prepare_proxy", "full_autopilot"):
             raise ValueError(f"Nepodporovany rezim fronty: {mode}")
         item = {
             "id": f"q_{uuid.uuid4().hex[:8]}",
             "project_id": project_id,
             "mode": mode,
+            "style": style if style in ("retro8mm", "classic", "modern") else "retro8mm",
             "status": "queued",
             "stage": "Ve frontě",
             "progress_pct": 0.0,
@@ -88,6 +89,24 @@ class StudioQueueManager:
                     elif it["status"] == "running":
                         it["stage"] = "Ruším úlohu…"
                     self._save_unlocked()
+                    return dict(it)
+        return None
+
+    def retry(self, item_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            for it in self._items:
+                if it["id"] == item_id:
+                    if it.get("status") not in ("failed", "cancelled"):
+                        raise ValueError(f"Opakovat lze jen chybnou nebo zrusenou ulohu (aktualni stav: {it.get('status')}).")
+                    self._cancel_flags.discard(item_id)
+                    it["status"] = "queued"
+                    it["stage"] = "Ve frontě (opakování)"
+                    it["progress_pct"] = 0.0
+                    it["error"] = None
+                    it["started_at"] = None
+                    it["finished_at"] = None
+                    self._save_unlocked()
+                    self._wake.set()
                     return dict(it)
         return None
 

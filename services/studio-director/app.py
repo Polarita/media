@@ -74,6 +74,28 @@ def _save_project(proj: ProjectManifest) -> ProjectManifest:
     return proj
 
 
+def _movie_folder_name(proj: ProjectManifest) -> str:
+    """Derive clean movie folder/file name (e.g. '2026-07-dovolena-Recko-potapeni') preserving spaces & Czech diacritics."""
+    cand = ""
+    if proj.source_dir:
+        try:
+            sd = Path(proj.source_dir).resolve()
+            if sd not in ALLOWED_MEDIA_ROOTS and sd.name:
+                cand = sd.name
+        except Exception:
+            pass
+    if not cand:
+        inp = Path(proj.input_path)
+        if inp.stem and inp.stem not in ("assembled_source", ""):
+            cand = inp.stem
+        elif proj.name:
+            cand = proj.name
+        else:
+            cand = proj.project_id
+    cand = cand.replace("/", "-").replace("\\", "-").replace("\x00", "").replace("..", "").strip(" .")
+    return cand or proj.project_id
+
+
 def _safe_media_path(raw: str) -> Path:
     rp = Path(raw).resolve()
     for root in ALLOWED_MEDIA_ROOTS:
@@ -568,7 +590,10 @@ def api_build_master(pid: str) -> dict[str, Any]:
     )
     proj.assets.otio_version = ver
     proj.assets.latest_otio = str(otio_path)
-    master_path = Path(proj.input_path).with_name(f"{Path(proj.input_path).stem}-studio-master.mp4")
+    movie_name = _movie_folder_name(proj)
+    renders_dir = PROJECTS_DIR / pid / "renders"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    master_path = renders_dir / f"{movie_name}.mp4"
     sub_tracks = [{"lang": lang, "path": sp} for lang, sp in (proj.assets.subtitles_srt or {}).items() if sp and Path(sp).is_file()]
     mixed_a = proj.assets.mixed_audio if (proj.assets.mixed_audio and Path(proj.assets.mixed_audio).is_file()) else None
     try:
@@ -1039,28 +1064,43 @@ def api_publish_jellyfin(pid: str, req: PublishJellyfinReq = PublishJellyfinReq(
         proj.assets.photocraft_project = aw_res.get("photocraft_project")
         _save_project(proj)
 
+    movie_name = _movie_folder_name(proj)
     target_video = (
         proj.assets.master_mp4
         if (not req.artwork_only and proj.assets.master_mp4 and Path(proj.assets.master_mp4).is_file())
         else proj.input_path
     )
-    dest_dir = req.dest_dir or proj.source_dir or (str(Path(proj.input_path).parent) if str(proj.input_path).startswith("/media/") else "/media/Videa-nestrihana")
+    videa_dir = f"/media/Videa/{movie_name}"
+    if not req.artwork_only:
+        dest_dir = req.dest_dir or videa_dir
+        out_filename = f"{movie_name}.mp4"
+    else:
+        if req.dest_dir:
+            dest_dir = req.dest_dir
+        elif Path(videa_dir).is_dir():
+            dest_dir = videa_dir
+        else:
+            dest_dir = proj.source_dir or (str(Path(proj.input_path).parent) if str(proj.input_path).startswith("/media/") else "/media/Videa-nestrihana")
+        out_filename = f"{movie_name}.mp4" if Path(videa_dir).is_dir() else None
+    pub_args: dict[str, Any] = {
+        "video_path": target_video,
+        "dest_dir": dest_dir,
+        "title": proj.script.title,
+        "year": proj.script.year or "",
+        "plot": proj.script.description or f"{proj.script.title} — restaurováno v KinoLab Studio 2027.",
+        "poster_path": proj.assets.poster_jpg,
+        "fanart_path": proj.assets.fanart_jpg,
+        "genres": ["Rodinný archiv", "Dokument"],
+        "tags": ["KinoLab Studio 2027", proj.script.style],
+        "artwork_only": req.artwork_only,
+    }
+    if out_filename:
+        pub_args["output_filename"] = out_filename
     try:
         res = MCP_AGENTS["master"].call_tool(
             "publish_jellyfin",
-            {
-                "video_path": target_video,
-                "dest_dir": dest_dir,
-                "title": proj.script.title,
-                "year": proj.script.year or "",
-                "plot": proj.script.description or f"{proj.script.title} — restaurováno v KinoLab Studio 2027.",
-                "poster_path": proj.assets.poster_jpg,
-                "fanart_path": proj.assets.fanart_jpg,
-                "genres": ["Rodinný archiv", "Dokument"],
-                "tags": ["KinoLab Studio 2027", proj.script.style],
-                "artwork_only": req.artwork_only,
-            },
-            timeout=120.0,
+            pub_args,
+            timeout=300.0,
         )
     except MCPClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -1114,9 +1154,11 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
         if is_cancelled_cb():
             raise RuntimeError("Zruseno uzivatelem")
 
+    item_style = str(item.get("style") or "retro8mm")
+
     if mode == "prepare_proxy":
         update_cb("Analyzuji scény (CV/VLM)…", 10)
-        api_analyze_project(pid, AnalyzeReq(auto_script=True))
+        api_analyze_project(pid, AnalyzeReq(auto_script=True, style=item_style))
         _check_cancel()
 
         update_cb("Renderuji titulky (Remotion 4)…", 28)
@@ -1143,7 +1185,7 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
     proj = _load_project(pid)
     if not proj.analysis or not proj.script:
         update_cb("Analyzuji scény…", 5)
-        api_analyze_project(pid, AnalyzeReq(auto_script=True))
+        api_analyze_project(pid, AnalyzeReq(auto_script=True, style=item_style))
         proj = _load_project(pid)
     _check_cancel()
 
@@ -1219,7 +1261,7 @@ def api_queue_enqueue(req: QueueEnqueueReq) -> dict[str, Any]:
     enqueued: list[dict[str, Any]] = []
     for pid in req.project_ids:
         _load_project(pid)
-        enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode))
+        enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode, style=req.style))
     for raw_p in req.input_paths:
         src = _safe_media_path(raw_p)
         if not (src.is_file() or src.is_dir()):
@@ -1227,13 +1269,24 @@ def api_queue_enqueue(req: QueueEnqueueReq) -> dict[str, Any]:
         pid = validate_project_id(_slug_from_name(src.name))
         if not _manifest_path(pid).is_file():
             _save_project(_init_project_manifest(pid=pid, name=src.name if src.is_dir() else src.stem, input_path=str(src)))
-        enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode))
+        enqueued.append(QUEUE_MGR.enqueue(pid, mode=req.mode, style=req.style))
     return {"enqueued": enqueued, "items": QUEUE_MGR.list_items()}
 
 
 @app.post("/api/queue/{item_id}/cancel")
 def api_queue_cancel(item_id: str) -> dict[str, Any]:
     res = QUEUE_MGR.cancel(item_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Polozka fronty nenalezena.")
+    return {"item": res, "items": QUEUE_MGR.list_items()}
+
+
+@app.post("/api/queue/{item_id}/retry")
+def api_queue_retry(item_id: str) -> dict[str, Any]:
+    try:
+        res = QUEUE_MGR.retry(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not res:
         raise HTTPException(status_code=404, detail="Polozka fronty nenalezena.")
     return {"item": res, "items": QUEUE_MGR.list_items()}

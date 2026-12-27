@@ -391,6 +391,7 @@ def tool_qc_verify(video_path: str) -> dict[str, Any]:
             "genres": {"type": "array", "items": {"type": "string"}},
             "tags": {"type": "array", "items": {"type": "string"}},
             "artwork_only": {"type": "boolean", "default": False},
+            "output_filename": {"type": "string"},
         },
         "required": ["video_path", "dest_dir", "title"],
     },
@@ -406,13 +407,20 @@ def tool_publish_jellyfin(
     genres: Optional[list[str]] = None,
     tags: Optional[list[str]] = None,
     artwork_only: bool = False,
+    output_filename: Optional[str] = None,
 ) -> dict[str, Any]:
     src = _safe_path(video_path)
     dst_dir = _safe_path(dest_dir)
     if not src.is_file():
         raise FileNotFoundError(f"Video nenalezeno: {src}")
+    if output_filename is not None and output_filename.strip():
+        safe_name = Path(output_filename.strip()).name
+        if not safe_name or safe_name in (".", "..") or "/" in safe_name or "\\" in safe_name or "\x00" in safe_name:
+            raise ValueError(f"Neplatny nazev souboru: {output_filename!r}")
+    else:
+        safe_name = src.name
     dst_dir.mkdir(parents=True, exist_ok=True)
-    dst_file = dst_dir / src.name
+    dst_file = dst_dir / safe_name
     written_files: list[str] = []
 
     if not artwork_only and dst_file.resolve() != src.resolve():

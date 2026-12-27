@@ -74,6 +74,7 @@
         <div class="row">
           <button onclick="createAndAnalyze()">Vytvořit projekt &amp; Analyzovat</button>
           <button class="sec" onclick="enqueueSelectedFiles()">📦 Do noční fronty (Proxy)</button>
+          <button onclick="enqueueSelectedAutopilot()">🚀 Zaškrtané rovnou na Autopilot</button>
         </div>
       </div>
 
@@ -765,12 +766,14 @@ async function generateArtwork() {
 
 async function publishJellyfin() {
   if (!currentProject) return;
+  const hasMaster = !!(currentProject.assets && currentProject.assets.master_mp4);
   try {
-    log('Publikuji poster.jpg, fanart.jpg a .nfo do Jellyfinu…');
-    const res = await api(`/api/projects/${currentProject.project_id}/publish-jellyfin`, {method:'POST', body: JSON.stringify({artwork_only: true})});
+    log(hasMaster ? 'Publikuji finální film + plakát + .nfo do /mnt/mourek/Videa/…' : 'Publikuji poster.jpg, fanart.jpg a .nfo do Jellyfinu…');
+    const res = await api(`/api/projects/${currentProject.project_id}/publish-jellyfin`, {method:'POST', body: JSON.stringify({artwork_only: !hasMaster})});
     const p = res.publish || {};
-    document.getElementById('artcraftMeta').textContent = `Jellyfin OK (HTTP ${p.jellyfin_refresh_http}) · soubory: ${(p.written_files || []).length}`;
-    log(`Publikováno do Jellyfinu (HTTP ${p.jellyfin_refresh_http}).`);
+    const dest = p.dest_dir || '';
+    document.getElementById('artcraftMeta').textContent = `Jellyfin OK (HTTP ${p.jellyfin_refresh_http}) · ${dest} · soubory: ${(p.written_files || []).length}`;
+    log(`Publikováno do ${dest} (HTTP ${p.jellyfin_refresh_http}).`);
     openProject(res.project);
   } catch (e) { log('Chyba publikace do Jellyfinu: ' + e.message); alert(e.message); }
 }
@@ -857,6 +860,7 @@ async function loadQueue() {
         </div>
         <div class="small">${esc(it.mode)} · ${esc(it.stage || '')}${it.error ? ' · '+esc(it.error) : ''}</div>
         ${(it.status==='queued'||it.status==='running') ? `<button class="sec" style="margin-top:4px;padding:2px 6px;font-size:11px" onclick="cancelQueueItem('${esc(it.id)}')">Zrušit</button>` : ''}
+        ${(it.status==='failed'||it.status==='cancelled') ? `<button class="sec" style="margin-top:4px;padding:2px 6px;font-size:11px" onclick="retryQueueItem('${esc(it.id)}')">🔄 Znovu spustit</button>` : ''}
       </div>`).join('');
   } catch (_) {}
 }
@@ -881,6 +885,29 @@ async function enqueueAutopilot() {
     log(`Autopilot spuštěn ve frontě pro ${currentProject.project_id}.`);
     loadQueue();
   } catch (e) { log('Chyba Autopilota: ' + e.message); alert(e.message); }
+}
+
+async function enqueueSelectedAutopilot() {
+  const paths = [...batchSelected];
+  if (!paths.length && selectedPath) paths.push(selectedPath);
+  if (!paths.length) { alert('Zaškrtni jednu nebo více složek / filmů v seznamu.'); return; }
+  try {
+    const style = document.getElementById('newStyle').value;
+    await api('/api/queue/enqueue', {method:'POST', body: JSON.stringify({input_paths: paths, mode:'full_autopilot', style})});
+    log(`Přidáno rovnou na Autopilot: ${paths.length} položek.`);
+    batchSelected.clear();
+    updateSelectionInfo();
+    loadQueue();
+    loadProjects();
+  } catch (e) { log('Chyba hromadného Autopilota: ' + e.message); alert(e.message); }
+}
+
+async function retryQueueItem(id) {
+  try {
+    await api(`/api/queue/${id}/retry`, {method:'POST'});
+    log(`Úloha ${id} znovu zařazena do fronty.`);
+    loadQueue();
+  } catch (e) { log('Chyba opakování úlohy: ' + e.message); alert(e.message); }
 }
 
 async function cancelQueueItem(id) {
