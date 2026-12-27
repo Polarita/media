@@ -1,0 +1,41 @@
+[Unit]
+Description=KinoLab Studio 2027 — studio-director (AI Film Director Orchestrator + Web UI :6900)
+After=network-online.target kinolab-studio-network.service kinolab-editor.service kinolab-titles.service kinolab-restorer.service kinolab-master.service
+Requires=kinolab-studio-network.service
+
+[Container]
+Image=localhost/kinolab-director:2027
+ContainerName=kinolab-director
+Network=kinolab-studio.network
+IP=10.89.10.15
+PublishPort=6900:8000
+User=1000:1000
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Tmpfs=/tmp:rw,size=256m
+PodmanArgs=--add-host=kinolab-editor:10.89.10.11
+PodmanArgs=--add-host=kinolab-titles:10.89.10.12
+PodmanArgs=--add-host=kinolab-restorer:10.89.10.13
+PodmanArgs=--add-host=kinolab-master:10.89.10.14
+Environment=EDITOR_URL=http://kinolab-editor:8000
+Environment=TITLES_URL=http://kinolab-titles:8000
+Environment=RESTORER_URL=http://kinolab-restorer:8000
+Environment=MASTER_URL=http://kinolab-master:8000
+Volume=/srv/kinolab-studio/projects:/studio/projects:rw
+Volume=/mnt/mourek/Videa-nestrihana:/media/Videa-nestrihana:ro
+Volume=/mnt/mourek/Filmy:/media/Filmy:ro
+Volume=/mnt/mourek/Videa:/media/Videa:ro
+HealthCmd=curl -fsS http://127.0.0.1:8000/api/health || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+
+[Service]
+Restart=always
+RestartSec=5
+MemoryMax=512M
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

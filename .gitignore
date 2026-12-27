@@ -1,0 +1,10 @@
+secrets/
+projects/
+notes/
+tmp/
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+*.bak*
+bundle/

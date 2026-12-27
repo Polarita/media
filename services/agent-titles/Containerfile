@@ -1,0 +1,28 @@
+FROM node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ffmpeg ca-certificates \
+    libnss3 libdbus-1-3 libatk1.0-0 libgbm1 libasound2 \
+    libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 \
+    libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2 \
+    libdrm2 libxshmfence1 libexpat1 fontconfig \
+    fonts-dejavu-core fonts-liberation fonts-noto-core \
+    && fc-cache -fv >/dev/null \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY services/agent-titles/package.json /app/package.json
+RUN npm install --no-audit --no-fund
+
+COPY services/agent-titles/tsconfig.json /app/tsconfig.json
+COPY services/agent-titles/src /app/src
+COPY services/agent-titles/scripts /app/scripts
+COPY services/agent-titles/server.mjs /app/server.mjs
+
+RUN node scripts/prebundle.mjs \
+    && node -e "import('@remotion/renderer').then(async r => { const res = await r.ensureBrowser(); console.log('BROWSER_READY:', JSON.stringify(res)); })" \
+    && chmod 0755 /app /app/bundle \
+    && chmod -R a+rX /app/node_modules
+ENV HOME=/tmp TMPDIR=/tmp NODE_ENV=production REMOTION_BUNDLE_DIR=/app/bundle
+EXPOSE 8000
+CMD ["node", "server.mjs"]

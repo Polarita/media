@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KinoLab Studio 2027 — AI Film Director</title>
+  <style>
+    :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#e8a84a; --ok:#2ea043; --err:#f85149; --info:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding:14px 20px; background:#090c10; border-bottom:1px solid var(--border); }
+    h1 { margin:0; font-size:19px; color:var(--accent); letter-spacing:.03em; }
+    .badges { display:flex; flex-wrap:wrap; gap:8px; }
+    .badge { padding:4px 10px; border-radius:999px; font-size:12px; border:1px solid var(--border); background:#11161d; }
+    .badge.ok { border-color:var(--ok); color:#7ee787; }
+    .badge.err { border-color:var(--err); color:#ffa198; }
+    main { max-width:1400px; margin:0 auto; padding:18px; display:grid; grid-template-columns:340px 1fr; gap:18px; }
+    @media (max-width:960px) { main { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
+    .card h2 { margin:0 0 12px 0; font-size:15px; color:var(--accent); }
+    label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
+    input, select, textarea { width:100%; background:#0d1117; border:1px solid var(--border); color:var(--text); border-radius:6px; padding:7px 9px; font-size:13px; }
+    button { background:var(--accent); color:#111; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; font-size:13px; }
+    button.sec { background:#21262d; color:var(--text); border:1px solid var(--border); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; }
+    .bitem { display:flex; justify-content:space-between; padding:6px 8px; border-radius:6px; cursor:pointer; font-size:13px; border:1px solid transparent; }
+    .bitem:hover { background:#1f242c; }
+    .bitem.active { background:#292214; border-color:var(--accent); }
+    .scenes { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px; }
+    .scene { background:#0d1117; border:1px solid var(--border); border-radius:8px; overflow:hidden; font-size:12px; }
+    .scene img { width:100%; height:96px; object-fit:cover; display:block; background:#000; }
+    .scene .meta { padding:6px 8px; }
+    .tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; margin-right:4px; }
+    .tag.bw { background:#374151; color:#e5e7eb; }
+    .tag.col { background:#1e3a5f; color:#7dd3fc; }
+    .preview-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:12px; margin-top:10px; }
+    .preview-grid img { width:100%; border-radius:8px; border:1px solid var(--border); }
+    video { width:100%; max-height:480px; border-radius:8px; background:#000; border:1px solid var(--border); }
+    #log { font-family:monospace; font-size:12px; color:#c9d1d9; background:#090c10; border:1px solid var(--border); border-radius:6px; padding:8px 10px; max-height:140px; overflow:auto; white-space:pre-wrap; }
+    .small { font-size:12px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>🎬 KinoLab Studio 2027</h1>
+      <div class="small">Podman + Quadlet · MCP Multi-Agent · OpenTimelineIO · Remotion 4</div>
+    </div>
+    <div id="agentBadges" class="badges"><span class="badge">Načítám agenty…</span></div>
+  </header>
+
+  <main>
+    <aside>
+      <div class="card">
+        <h2>📁 Projekty</h2>
+        <div id="projectList" class="small">Načítám…</div>
+      </div>
+
+      <div class="card">
+        <h2>🎞 Vybrat zdrojový film</h2>
+        <div id="curDir" class="small" style="margin-bottom:6px">/</div>
+        <div id="browser" style="max-height:240px; overflow:auto;"></div>
+        <label>ID projektu (slug)</label>
+        <input id="newPid" placeholder="napr. 1991-mejdan-studio" />
+        <label>Styl titulků</label>
+        <select id="newStyle">
+          <option value="retro8mm">Retro 8mm (teplá archivní estetika)</option>
+          <option value="classic">Klasika (zlaté kinové titulky)</option>
+          <option value="modern">Moderní (čistý dokument)</option>
+        </select>
+        <div class="row">
+          <button onclick="createAndAnalyze()">Vytvořit projekt &amp; Analyzovat scény</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>📋 Log</h2>
+        <div id="log">Připraveno.</div>
+      </div>
+    </aside>
+
+    <section>
+      <div id="emptyState" class="card">
+        <h2>Vítej v KinoLab Studio 2027</h2>
+        <p class="small">Vyber vlevo projekt nebo zdrojový film z <code>/media/Videa-nestrihana</code>. Režisér rozdělí film na scény přes <b>agent-editor</b>, navrhne scénář a kapitoly, vyrenderuje úvodní/závěrečné titulky přes <b>Remotion 4</b> a sestaví <b>OpenTimelineIO</b> timeline s 480p proxy náhledem ke schválení.</p>
+      </div>
+
+      <div id="workspace" style="display:none">
+        <div class="card">
+          <h2 id="wsTitle">Projekt</h2>
+          <div id="wsMeta" class="small"></div>
+          <div class="row">
+            <button class="sec" onclick="reanalyze()">🔍 Znovu analyzovat scény</button>
+            <button onclick="renderTitles()">🎨 Vygenerovat titulky (Remotion 4)</button>
+            <button onclick="buildProxy()">▶ Sestavit OTIO &amp; 480p Proxy náhled</button>
+            <a id="otioLink" href="#" style="color:var(--info);font-size:13px;display:none">⬇ Stáhnout .otio</a>
+          </div>
+          <div class="row">
+            <button class="sec" onclick="startRestore()">✨ Spustit AI remaster obrazu (wendyho-pc ↔ fulnek)</button>
+            <button class="sec" onclick="buildMaster()">🏆 Vyexportovat finální 1080p Master</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>📝 Režijní scénář (Úvod, Kapitoly, Závěr)</h2>
+          <div style="display:grid; grid-template-columns:1fr 180px 120px; gap:8px;">
+            <div><label>Název filmu</label><input id="scTitle" /></div>
+            <div><label>Styl</label><select id="scStyle"><option value="retro8mm">retro8mm</option><option value="classic">classic</option><option value="modern">modern</option></select></div>
+            <div><label>Rok</label><input id="scYear" /></div>
+          </div>
+          <label>Podtitul úvodního titulku</label>
+          <input id="scIntroSub" />
+          <label>Podtitul závěrečných titulků</label>
+          <input id="scEndSub" />
+          <div class="row"><button class="sec" onclick="saveScript()">💾 Uložit scénář</button></div>
+        </div>
+
+        <div id="titlesCard" class="card" style="display:none">
+          <h2>🎨 Náhled titulků (Remotion 4)</h2>
+          <div id="titlesGrid" class="preview-grid"></div>
+        </div>
+
+        <div id="proxyCard" class="card" style="display:none">
+          <h2>▶ 480p Proxy náhled (OTIO)</h2>
+          <video id="proxyVideo" controls></video>
+          <div id="proxyMeta" class="small" style="margin-top:6px"></div>
+        </div>
+
+        <div class="card">
+          <h2>🎞 Detekované scény</h2>
+          <div id="scenesGrid" class="scenes"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+let selectedPath = null;
+let currentProject = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function log(msg) {
+  const el = document.getElementById('log');
+  el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + el.textContent;
+}
+async function api(url, opts={}) {
+  const r = await fetch(url, {headers: {'Content-Type':'application/json'}, ...opts});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+  return data;
+}
+
+async function loadAgents() {
+  try {
+    const d = await api('/api/agents');
+    const b = document.getElementById('agentBadges');
+    b.innerHTML = '';
+    for (const [k, v] of Object.entries(d.agents || {})) {
+      const span = document.createElement('span');
+      span.className = 'badge ' + (v.online ? 'ok' : 'err');
+      span.textContent = `${v.online ? '🟢' : '🔴'} ${k} (${(v.tools || []).length})`;
+      span.title = v.online ? (v.tools || []).join(', ') : (v.error || 'offline');
+      b.appendChild(span);
+    }
+  } catch (e) { log('Chyba načtení agentů: ' + e.message); }
+}
+
+async function loadDir(dir) {
+  const d = await api(dir ? '/api/files?dir=' + encodeURIComponent(dir) : '/api/files');
+  document.getElementById('curDir').textContent = d.dir;
+  const b = document.getElementById('browser');
+  b.innerHTML = '';
+  if (d.parent) {
+    const up = document.createElement('div');
+    up.className = 'bitem'; up.textContent = '⬆ ..';
+    up.onclick = () => loadDir(d.parent); b.appendChild(up);
+  }
+  for (const e of d.entries) {
+    const div = document.createElement('div');
+    div.className = 'bitem' + (e.path === selectedPath ? ' active' : '');
+    div.innerHTML = `<span>${e.type==='dir'?'📁':'🎞'} ${esc(e.name)}</span>`;
+    div.onclick = () => {
+      if (e.type === 'dir') loadDir(e.path);
+      else {
+        selectedPath = e.path;
+        document.getElementById('newPid').value = e.name.replace(/\.[^.]+$/, '').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') + '-studio';
+        loadDir(d.dir);
+      }
+    };
+    b.appendChild(div);
+  }
+}
+
+async function loadProjects() {
+  const d = await api('/api/projects');
+  const el = document.getElementById('projectList');
+  if (!d.projects.length) { el.textContent = 'Zatím žádné projekty.'; return; }
+  el.innerHTML = '';
+  for (const p of d.projects) {
+    const div = document.createElement('div');
+    div.className = 'bitem' + (currentProject && currentProject.project_id === p.project_id ? ' active' : '');
+    div.innerHTML = `<span>🎬 ${esc(p.name)}</span><span class="small">v${p.assets?.otio_version || 0}</span>`;
+    div.onclick = () => openProject(p);
+    el.appendChild(div);
+  }
+}
+
+function openProject(p) {
+  currentProject = p;
+  document.getElementById('emptyState').style.display = 'none';
+  document.getElementById('workspace').style.display = 'block';
+  document.getElementById('wsTitle').textContent = `🎬 ${p.name} (${p.project_id})`;
+  const a = p.analysis;
+  document.getElementById('wsMeta').textContent = a
+    ? `${p.input_path} · ${a.width}×${a.height} @ ${a.fps} fps · ${a.duration_s} s · ${(a.scenes || []).length} scén · crop ${JSON.stringify(a.crop)}`
+    : p.input_path;
+  if (p.script) {
+    document.getElementById('scTitle').value = p.script.title || '';
+    document.getElementById('scStyle').value = p.script.style || 'retro8mm';
+    document.getElementById('scYear').value = p.script.year || '';
+    document.getElementById('scIntroSub').value = p.script.intro?.subtitle || '';
+    document.getElementById('scEndSub').value = p.script.end_credits?.subtitle || '';
+  }
+  const ol = document.getElementById('otioLink');
+  if (p.assets?.latest_otio) { ol.href = `/api/projects/${p.project_id}/otio`; ol.style.display = 'inline'; } else ol.style.display = 'none';
+
+  const tgrid = document.getElementById('titlesGrid');
+  tgrid.innerHTML = '';
+  const ts = Date.now();
+  const titleItems = [];
+  if (p.assets?.intro_png) titleItems.push(['Úvodní titulek', `/projects-files/${p.project_id}/titles/intro.png?t=${ts}`]);
+  for (const [k, v] of Object.entries(p.assets?.chapter_cards_png || {})) {
+    const fn = v.split('/').pop();
+    titleItems.push([`Kapitola ${k}`, `/projects-files/${p.project_id}/titles/${fn}?t=${ts}`]);
+  }
+  if (p.assets?.end_credits_png) titleItems.push(['Závěrečné titulky', `/projects-files/${p.project_id}/titles/end_credits.png?t=${ts}`]);
+  if (titleItems.length) {
+    document.getElementById('titlesCard').style.display = 'block';
+    for (const [lbl, src] of titleItems) {
+      tgrid.innerHTML += `<div><div class="small" style="margin-bottom:4px">${esc(lbl)}</div><img src="${esc(src)}" /></div>`;
+    }
+  } else document.getElementById('titlesCard').style.display = 'none';
+
+  if (p.assets?.proxy_mp4) {
+    document.getElementById('proxyCard').style.display = 'block';
+    const v = document.getElementById('proxyVideo');
+    const fn = p.assets.proxy_mp4.split('/').pop();
+    v.src = `/projects-files/${p.project_id}/renders/${fn}?t=${ts}`;
+    document.getElementById('proxyMeta').textContent = p.last_qc
+      ? `QC: ${p.last_qc.video?.width}×${p.last_qc.video?.height} · ${p.last_qc.duration_s} s · ${(p.last_qc.size_bytes/1048576).toFixed(1)} MiB · ${(p.last_qc.chapters || []).length} kapitol`
+      : '';
+  } else document.getElementById('proxyCard').style.display = 'none';
+
+  const sg = document.getElementById('scenesGrid');
+  sg.innerHTML = '';
+  for (const sc of (a?.scenes || [])) {
+    sg.innerHTML += `<div class="scene">${sc.keyframe_relpath ? `<img src="/projects-files/${p.project_id}/${esc(sc.keyframe_relpath)}" />` : ''}<div class="meta"><span class="tag ${sc.is_bw?'bw':'col'}">${sc.is_bw?'ČB':'Barva'}</span><b>#${sc.index+1}</b><div class="small">${sc.start_s.toFixed(1)}s – ${sc.end_s.toFixed(1)}s (C=${sc.mean_chroma})</div></div></div>`;
+  }
+  loadProjects();
+}
+
+async function createAndAnalyze() {
+  if (!selectedPath) { alert('Nejprve vyber film.'); return; }
+  const pid = document.getElementById('newPid').value.trim();
+  const style = document.getElementById('newStyle').value;
+  try {
+    log(`Vytvářím projekt ${pid}…`);
+    await api('/api/projects', {method:'POST', body: JSON.stringify({project_id: pid, name: pid, input_path: selectedPath, style})});
+    log(`Spouštím analýzu scén (agent-editor)…`);
+    const res = await api(`/api/projects/${pid}/analyze`, {method:'POST', body: JSON.stringify({style, auto_script: true})});
+    log(`Analýza hotova: ${res.project.analysis.scenes.length} scén.`);
+    openProject(res.project);
+  } catch (e) { log('Chyba: ' + e.message); alert(e.message); }
+}
+
+async function reanalyze() {
+  if (!currentProject) return;
+  try {
+    log('Analyzuji scény…');
+    const res = await api(`/api/projects/${currentProject.project_id}/analyze`, {method:'POST', body: JSON.stringify({style: document.getElementById('scStyle').value, auto_script: true})});
+    openProject(res.project); log('Hotovo.');
+  } catch (e) { log('Chyba: ' + e.message); }
+}
+
+async function saveScript() {
+  if (!currentProject?.script) return;
+  const sc = structuredClone(currentProject.script);
+  sc.title = document.getElementById('scTitle').value;
+  sc.style = document.getElementById('scStyle').value;
+  sc.year = document.getElementById('scYear').value;
+  sc.intro.title = sc.title; sc.intro.style = sc.style; sc.intro.year = sc.year;
+  sc.intro.subtitle = document.getElementById('scIntroSub').value;
+  sc.end_credits.style = sc.style;
+  sc.end_credits.subtitle = document.getElementById('scEndSub').value;
+  const res = await api(`/api/projects/${currentProject.project_id}/script`, {method:'PUT', body: JSON.stringify(sc)});
+  openProject(res.project); log('Scénář uložen.');
+}
+
+async function renderTitles() {
+  if (!currentProject) return;
+  try {
+    log('Renderuji titulky přes Remotion 4 (může trvat 20–60 s)…');
+    const res = await api(`/api/projects/${currentProject.project_id}/render-titles`, {method:'POST', body: JSON.stringify({resolution:'720p'})});
+    log('Titulky hotovy: ' + res.rendered.join(', '));
+    openProject(res.project);
+  } catch (e) { log('Chyba titulků: ' + e.message); alert(e.message); }
+}
+
+async function buildProxy() {
+  if (!currentProject) return;
+  try {
+    log('Sestavuji OTIO timeline & 480p Proxy náhled (agent-master)…');
+    const res = await api(`/api/projects/${currentProject.project_id}/build-proxy`, {method:'POST', body: JSON.stringify({max_video_s: 30})});
+    log('Proxy náhled hotový.');
+    openProject(res.project);
+  } catch (e) { log('Chyba proxy: ' + e.message); alert(e.message); }
+}
+
+async function startRestore() {
+  if (!currentProject) return;
+  try {
+    log('Spouštím AI remaster obrazu přes agent-restorer…');
+    const res = await api(`/api/projects/${currentProject.project_id}/start-restore`, {method:'POST', body: JSON.stringify({backend:'auto', chunk_frames:100})});
+    log('Remaster spuštěn: ' + res.job.id);
+    openProject(res.project);
+  } catch (e) { log('Chyba remasteru: ' + e.message); }
+}
+
+async function buildMaster() {
+  if (!currentProject) return;
+  try {
+    log('Exportuji 1080p master…');
+    const res = await api(`/api/projects/${currentProject.project_id}/build-master`, {method:'POST'});
+    log('Master hotový: ' + res.master_result.output_path);
+    openProject(res.project);
+  } catch (e) { log('Chyba masteru: ' + e.message); }
+}
+
+loadAgents(); loadDir(); loadProjects();
+setInterval(loadAgents, 15000);
+</script>
+</body>
+</html>

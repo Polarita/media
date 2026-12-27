@@ -1,0 +1,31 @@
+[Unit]
+Description=KinoLab Studio 2027 — agent-titles (Remotion 4 + Headless Chromium MCP)
+After=network-online.target kinolab-studio-network.service
+Requires=kinolab-studio-network.service
+
+[Container]
+Image=localhost/kinolab-titles:2027
+ContainerName=kinolab-titles
+Network=kinolab-studio.network
+IP=10.89.10.12
+User=1000:1000
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+ShmSize=512m
+Tmpfs=/tmp:rw,size=1024m
+Volume=/srv/kinolab-studio/projects:/studio/projects:rw
+Volume=/mnt/mourek/Videa-nestrihana:/media/Videa-nestrihana:rw
+HealthCmd=curl -fsS http://127.0.0.1:8000/health || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+
+[Service]
+Restart=always
+RestartSec=5
+MemoryMax=2048M
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

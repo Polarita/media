@@ -1,0 +1,11 @@
+[Unit]
+Description=KinoLab Studio 2027 Isolated Podman Network
+
+[Network]
+NetworkName=kinolab-studio
+Subnet=10.89.10.0/24
+Gateway=10.89.10.1
+Internal=false
+
+[Install]
+WantedBy=multi-user.target

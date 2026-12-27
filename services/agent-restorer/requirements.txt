@@ -1,0 +1,5 @@
+fastapi>=0.115
+uvicorn>=0.32
+opencv-python-headless>=4.10
+onnxruntime-openvino>=1.20
+numpy>=1.26
