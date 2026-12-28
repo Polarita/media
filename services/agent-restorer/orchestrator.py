@@ -124,6 +124,9 @@ class CheckpointOrchestrator:
         worker_req: Callable[..., tuple[str, dict]],
         to_params: Callable[[dict], object],
         refresh_jellyfin: Callable[[], None],
+        upload_chunk_job: Optional[Callable[..., dict]] = None,
+        download_job_output: Optional[Callable[..., int]] = None,
+        delete_job_files: Optional[Callable[..., None]] = None,
     ):
         self.jobs = jobs
         self.cancel_events = cancel_events
@@ -133,6 +136,9 @@ class CheckpointOrchestrator:
         self.worker_req = worker_req
         self.to_params = to_params
         self.refresh_jellyfin = refresh_jellyfin
+        self.upload_chunk_job = upload_chunk_job
+        self.download_job_output = download_job_output
+        self.delete_job_files = delete_job_files
         self._reg_lock = threading.Lock()
         self._active_threads: dict[str, threading.Thread] = {}
         self._remote_ids: dict[str, Optional[str]] = {}
@@ -470,14 +476,29 @@ class CheckpointOrchestrator:
         ckpt_dir = src_path.parent
         remote_tmp_out = ckpt_dir / f"src_{idx:04d}-done.mp4"
         self._cleanup_chunk_temps(ckpt_dir, idx)
+        wh = self.get_worker_health(force=False)
+        use_http = bool(
+            self.upload_chunk_job
+            and self.download_job_output
+            and wh.get("supports_http_chunks")
+        )
+        rid = ""
         try:
-            _, rdata = self.worker_req(
-                "POST",
-                "/api/jobs",
-                {"path": str(src_path), "params": chunk_params},
-                timeout=30.0,
-                base_url=worker_url,
-            )
+            if use_http:
+                rdata = self.upload_chunk_job(
+                    src_path,
+                    chunk_params,
+                    base_url=worker_url,
+                    timeout=180.0,
+                )
+            else:
+                _, rdata = self.worker_req(
+                    "POST",
+                    "/api/jobs",
+                    {"path": str(src_path), "params": chunk_params},
+                    timeout=30.0,
+                    base_url=worker_url,
+                )
             rjob = rdata.get("job") or rdata
             rid = str(rjob.get("id") or "")
             if not rid:
@@ -537,6 +558,23 @@ class CheckpointOrchestrator:
                         "eta_s": eta_s,
                     })
                     if st == "done":
+                        if use_http:
+                            dl_tmp = ckpt_dir / f"out_{idx:04d}.http.mp4"
+                            dl_tmp.unlink(missing_ok=True)
+                            try:
+                                self.download_job_output(rid, dl_tmp, base_url=worker_url, timeout=180.0)
+                            except Exception:
+                                dl_tmp.unlink(missing_ok=True)
+                                self._cleanup_chunk_temps(ckpt_dir, idx)
+                                return (False, 0)
+                            nb = _verify_video_frames(dl_tmp)
+                            if nb <= 0:
+                                dl_tmp.unlink(missing_ok=True)
+                                self._cleanup_chunk_temps(ckpt_dir, idx)
+                                return (False, 0)
+                            os.replace(str(dl_tmp), str(out_path))
+                            self._cleanup_chunk_temps(ckpt_dir, idx)
+                            return (True, nb)
                         cand_path = Path(str(cur.get("output_path") or remote_tmp_out))
                         # Map back if worker returned a Windows SMB path
                         if not cand_path.is_file():
@@ -567,6 +605,8 @@ class CheckpointOrchestrator:
                         self._cleanup_chunk_temps(ckpt_dir, idx)
                         return (False, 0)
         finally:
+            if use_http and rid and self.delete_job_files:
+                self.delete_job_files(rid, base_url=worker_url, timeout=10.0)
             self._remote_ids[job_id] = None
             self._remote_urls[job_id] = None
 

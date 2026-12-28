@@ -49,6 +49,9 @@ ORCH = CheckpointOrchestrator(
     worker_req=BROKER.request,
     to_params=_to_params,
     refresh_jellyfin=lambda: None,
+    upload_chunk_job=BROKER.upload_chunk_job,
+    download_job_output=BROKER.download_job_output,
+    delete_job_files=BROKER.delete_job_files,
 )
 
 app = FastAPI(title="KinoLab Studio — agent-restorer")
@@ -58,6 +61,7 @@ mcp = MCPRegistry(server_name="kinolab-restorer", version="0.1.0")
 @app.on_event("startup")
 def _startup() -> None:
     BROKER.trigger_refresh_bg()
+    ORCH.restore_on_startup()
 
 
 @mcp.register(

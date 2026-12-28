@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import threading
@@ -10,6 +11,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
+
+import httpx
 
 WORKER_URLS = [
     u.strip().rstrip("/")
@@ -110,6 +113,8 @@ class GPUBroker:
                 "vram_total_mb": d.get("vram_total_mb"),
                 "models": d.get("models", {}),
                 "active_jobs": d.get("active_jobs", 0),
+                "supports_http_chunks": bool(d.get("supports_http_chunks", False)),
+                "contract_version": int(d.get("contract_version", 1)),
                 "token_configured": tok_ok,
             }
             with self._lock:
@@ -129,6 +134,8 @@ class GPUBroker:
                     "vram_total_mb": prev.get("vram_total_mb") or 6144,
                     "models": prev.get("models") or {},
                     "active_jobs": active,
+                    "supports_http_chunks": bool(prev.get("supports_http_chunks", False)),
+                    "contract_version": int(prev.get("contract_version", 1)),
                     "busy_health_fallback": True,
                     "token_configured": tok_ok,
                 }
@@ -142,3 +149,82 @@ class GPUBroker:
                 self._cache["ts"] = time.time()
                 self._cache["data"] = info
             return info
+
+
+    def upload_chunk_job(
+        self,
+        src_path: Path,
+        params: dict[str, Any],
+        base_url: str,
+        timeout: float = 180.0,
+    ) -> dict[str, Any]:
+        token = self.read_token()
+        params_b64 = base64.b64encode(json.dumps(params or {}).encode("utf-8")).decode("ascii")
+        headers: dict[str, str] = {
+            "Content-Type": "application/octet-stream",
+            "X-KinoLab-Filename": src_path.name,
+            "X-KinoLab-Params": params_b64,
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        def _iter_file():
+            with src_path.open("rb") as f:
+                while True:
+                    buf = f.read(1024 * 1024)
+                    if not buf:
+                        break
+                    yield buf
+
+        url = f"{base_url.rstrip('/')}/api/jobs/upload"
+        with httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0)) as client:
+            r = client.post(url, headers=headers, content=_iter_file())
+            r.raise_for_status()
+            return r.json()
+
+    def download_job_output(
+        self,
+        job_id: str,
+        dst_path: Path,
+        base_url: str,
+        timeout: float = 180.0,
+    ) -> int:
+        token = self.read_token()
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        tmp_path = dst_path.with_name(dst_path.name + ".dl.tmp")
+        tmp_path.unlink(missing_ok=True)
+        url = f"{base_url.rstrip('/')}/api/jobs/{job_id}/output"
+        total = 0
+        try:
+            with httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0)) as client:
+                with client.stream("GET", url, headers=headers) as r:
+                    r.raise_for_status()
+                    with tmp_path.open("wb") as f:
+                        for chunk in r.iter_bytes(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                                total += len(chunk)
+            os.replace(str(tmp_path), str(dst_path))
+            return total
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def delete_job_files(
+        self,
+        job_id: str,
+        base_url: str,
+        timeout: float = 10.0,
+    ) -> None:
+        token = self.read_token()
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        url = f"{base_url.rstrip('/')}/api/jobs/{job_id}/files"
+        try:
+            with httpx.Client(timeout=httpx.Timeout(timeout, connect=5.0)) as client:
+                client.delete(url, headers=headers)
+        except Exception:
+            pass
