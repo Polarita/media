@@ -1196,9 +1196,31 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
         if not proj.active_restore_job_id:
             api_start_restore(pid, StartRestoreReq(backend="auto", chunk_frames=100))
             proj = _load_project(pid)
-        jid = proj.active_restore_job_id
+            jid = proj.active_restore_job_id
+        else:
+            jid = proj.active_restore_job_id
+            try:
+                st0 = MCP_AGENTS["restorer"].call_tool("job_status", {"job_id": jid}, timeout=20.0)
+                job0 = st0.get("job") or {}
+                jstatus0 = str(job0.get("status") or "")
+                if jstatus0 in ("cancelled", "error", "failed") and job0.get("can_resume"):
+                    update_cb(f"Obnovuji AI remaster {jid} z checkpointu…", 10)
+                    MCP_AGENTS["restorer"].call_tool("resume_job", {"job_id": jid}, timeout=60.0)
+            except MCPClientError:
+                try:
+                    update_cb(f"Obnovuji AI remaster {jid} z checkpointu…", 10)
+                    MCP_AGENTS["restorer"].call_tool("resume_job", {"job_id": jid}, timeout=60.0)
+                except MCPClientError:
+                    api_start_restore(pid, StartRestoreReq(backend="auto", chunk_frames=100))
+                    proj = _load_project(pid)
+                    jid = proj.active_restore_job_id
         while True:
-            _check_cancel()
+            if is_cancelled_cb():
+                try:
+                    MCP_AGENTS["restorer"].call_tool("cancel_job", {"job_id": jid}, timeout=15.0)
+                except Exception:
+                    pass
+                raise RuntimeError("Zruseno uzivatelem")
             st = MCP_AGENTS["restorer"].call_tool("job_status", {"job_id": jid}, timeout=20.0)
             job = st.get("job") or {}
             jstatus = str(job.get("status") or "")

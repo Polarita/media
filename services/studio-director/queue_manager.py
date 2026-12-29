@@ -94,7 +94,7 @@ class StudioQueueManager:
 
     def retry(self, item_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
-            for it in self._items:
+            for idx, it in enumerate(self._items):
                 if it["id"] == item_id:
                     if it.get("status") not in ("failed", "cancelled"):
                         raise ValueError(f"Opakovat lze jen chybnou nebo zrusenou ulohu (aktualni stav: {it.get('status')}).")
@@ -105,6 +105,9 @@ class StudioQueueManager:
                     it["error"] = None
                     it["started_at"] = None
                     it["finished_at"] = None
+                    # Move to index 0 (tail of FIFO queue) so it never jumps ahead of earlier queued items
+                    self._items.pop(idx)
+                    self._items.insert(0, it)
                     self._save_unlocked()
                     self._wake.set()
                     return dict(it)
