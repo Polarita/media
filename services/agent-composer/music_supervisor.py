@@ -44,9 +44,18 @@ def _dialogue_density(segments: list[tuple[float, float, str]], start_s: float, 
     return round(min(1.0, overlap / span), 3)
 
 
-def _infer_theme_context(title: str, year: str, visual_notes_all: str) -> dict[str, Any]:
+def _infer_theme_context(title: str, year: str, visual_notes_all: str, is_archival: bool = True) -> dict[str, Any]:
     blob = f"{title} {year} {visual_notes_all}".lower()
+    year_int = int(year) if year.isdigit() else 0
     if any(k in blob for k in ["mejdan", "party", "párty", "oslava", "disc", "vinyl", "lp"]):
+        if not is_archival and year_int >= 2015:
+            return {
+                "kind": "party_retro",
+                "era": "modern upbeat",
+                "global_key": "F major",
+                "overall_style": "warm modern celebration underscore — upbeat acoustic guitar, Rhodes keys, light tight groove",
+                "theme_summary": "Živá moderní atmosféra oslavy s teplým rytmem a pozitivní energií.",
+            }
         return {
             "kind": "party_retro",
             "era": "early 1990s Czech" if year.startswith("199") else ("1980s retro" if year.startswith("198") else "vintage retro"),
@@ -55,6 +64,14 @@ def _infer_theme_context(title: str, year: str, visual_notes_all: str) -> dict[s
             "theme_summary": "Intimní nostalgický úvod se postupně promění v teplý, přátelský retro groove odpovídající domácímu mejdanu u vinylů.",
         }
     if any(k in blob for k in ["svatb", "wedding", "obrad", "obřad"]):
+        if not is_archival:
+            return {
+                "kind": "wedding",
+                "era": "modern romantic",
+                "global_key": "G major",
+                "overall_style": "tender acoustic strings, felt piano, warm modern romantic cinematic lift",
+                "theme_summary": "Jemná moderní romantická klavírně-smyčcová linka s radostným vyvrcholením.",
+            }
         return {
             "kind": "wedding",
             "era": f"{year} archival" if year else "timeless",
@@ -65,18 +82,34 @@ def _infer_theme_context(title: str, year: str, visual_notes_all: str) -> dict[s
     if any(k in blob for k in ["vánoc", "vanoc", "christmas", "stromeč"]):
         return {
             "kind": "christmas",
-            "era": f"{year} family archive" if year else "warm family",
+            "era": ("modern warm family" if not is_archival else (f"{year} family archive" if year else "warm family")),
             "global_key": "D major",
             "overall_style": "warm felt piano, celesta chimes, cozy acoustic guitar",
             "theme_summary": "Hřejivá rodinná vánoční atmosféra s jemným klavírem a akustickou kytarou.",
         }
-    if any(k in blob for k in ["dovolen", "výlet", "vylet", "moř", "hory", "léto", "leto", "summer"]):
+    if any(k in blob for k in ["potap", "potáp", "underwater", "dovolen", "výlet", "vylet", "moř", "hory", "léto", "leto", "summer"]):
+        if not is_archival:
+            return {
+                "kind": "travel",
+                "era": "modern coastal cinematic",
+                "global_key": "C major",
+                "overall_style": "breezy acoustic guitar, warm strings, modern sunlit cinematic underscore",
+                "theme_summary": "Lehká moderní cestovatelská atmosféra s akustickou kytarou a vzdušnými smyčkami.",
+            }
         return {
             "kind": "travel",
             "era": f"{year} vintage" if year else "sunlit retro",
             "global_key": "C major",
             "overall_style": "breezy acoustic guitar, warm upright bass, sunny analog synth pad",
             "theme_summary": "Lehká cestovatelská atmosféra s akustickou kytarou a teplým analogovým pozadím.",
+        }
+    if not is_archival:
+        return {
+            "kind": "modern_general",
+            "era": "modern cinematic",
+            "global_key": "G major",
+            "overall_style": "warm modern cinematic — felt piano, gentle strings, acoustic guitar",
+            "theme_summary": "Moderní filmová hudba sladěná s náladou a tempem střihu.",
         }
     return {
         "kind": "archival_general",
@@ -133,6 +166,7 @@ def _build_cue_profile(
     role: str,  # intro | chapter | credits
     visual_note: str,
     library_profiles: Optional[list[dict[str, Any]]],
+    is_archival: bool = True,
 ) -> MusicCue:
     dur_min = max(0.05, (end_s - start_s) / 60.0)
     cuts_per_min = len(scenes_in_span) / dur_min if scenes_in_span else 1.0
@@ -177,16 +211,29 @@ def _build_cue_profile(
     kind = ctx["kind"]
 
     if role == "intro":
-        mood = "nostalgic intimate inviting"
-        genre = "retro lo-fi jazz piano" if kind == "party_retro" else "warm archival cinema"
-        instruments = ["warm Rhodes electric piano", "soft brush drums", "tape hiss texture", "gentle upright bass"]
-        bpm = 88 if kind == "party_retro" else 82
-        energy = 0.34
-        vis = visual_note or f"Úvodní titulek ({era} archivní estetika)"
+        if not is_archival:
+            mood = "warm inviting emotional"
+            genre = "modern romantic cinema" if kind == "wedding" else "modern cinematic piano"
+            instruments = ["felt piano", "warm strings", "soft acoustic guitar", "gentle cello"]
+            bpm = 82
+            energy = 0.36
+            vis = visual_note or f"Úvodní titulek ({era})"
+        else:
+            mood = "nostalgic intimate inviting"
+            genre = "retro lo-fi jazz piano" if kind == "party_retro" else "warm archival cinema"
+            instruments = ["warm Rhodes electric piano", "soft brush drums", "tape hiss texture", "gentle upright bass"]
+            bpm = 88 if kind == "party_retro" else 82
+            energy = 0.34
+            vis = visual_note or f"Úvodní titulek ({era} archivní estetika)"
     elif role == "credits":
-        mood = "bittersweet warm nostalgic resolution"
-        genre = "analog synth & acoustic coda" if kind == "party_retro" else "warm orchestral piano coda"
-        instruments = ["felt piano", "warm analog pad", "soft acoustic guitar", "gentle bass swell"]
+        if not is_archival:
+            mood = "warm uplifting heartfelt resolution"
+            genre = "modern orchestral piano coda"
+            instruments = ["felt piano", "warm strings", "soft acoustic guitar", "gentle cello"]
+        else:
+            mood = "bittersweet warm nostalgic resolution"
+            genre = "analog synth & acoustic coda" if kind == "party_retro" else "warm orchestral piano coda"
+            instruments = ["felt piano", "warm analog pad", "soft acoustic guitar", "gentle bass swell"]
         bpm = 84
         energy = 0.32
         vis = visual_note or "Závěrečné titulky — klidné doznění hlavního motivu"
@@ -232,9 +279,10 @@ def _build_cue_profile(
     else:
         arrange_note = "cohesive melodic phrasing, smooth bar transitions"
 
+    mix_desc = "warm vintage analog mix" if is_archival else "clean modern cinematic studio mix"
     prompt = (
         f"Instrumental {era} {genre}, {mood}, featuring {', '.join(instruments)}, "
-        f"{bpm} BPM, key of {gkey}, {arrange_note}, warm vintage analog mix, no vocals"
+        f"{bpm} BPM, key of {gkey}, {arrange_note}, {mix_desc}, no vocals"
     )
     preferred = _match_library_track(bpm, energy, genre, mood, library_profiles)
 
@@ -270,7 +318,15 @@ def build_cue_sheet(
     title = str(script_dict.get("title") or project_id)
     year = str(script_dict.get("year") or "")
     vnotes = {str(k): str(v).strip() for k, v in (visual_notes or {}).items() if str(v).strip()}
-    ctx = _infer_theme_context(title, year, " ".join(vnotes.values()))
+    tmode = str(script_dict.get("treatment_mode") or "").strip().lower()
+    if tmode in ("digital_modern", "underwater_grade"):
+        is_archival = False
+    elif tmode == "archival_restore" or script_dict.get("needs_ai_remaster") is True:
+        is_archival = True
+    else:
+        year_int = int(year) if year.isdigit() else 0
+        is_archival = not (year_int >= 2015)
+    ctx = _infer_theme_context(title, year, " ".join(vnotes.values()), is_archival=is_archival)
     srt_segs = parse_srt_segments(transcript_srt_text)
     scenes = list(analysis_dict.get("scenes") or [])
     chapters = list(script_dict.get("chapters") or [])
@@ -294,6 +350,7 @@ def build_cue_sheet(
                 role="intro",
                 visual_note=vnotes.get("intro", ""),
                 library_profiles=library_profiles,
+                is_archival=is_archival,
             )
         )
         cue_idx += 1
@@ -328,6 +385,7 @@ def build_cue_sheet(
                 role="chapter",
                 visual_note=vnote,
                 library_profiles=library_profiles,
+                is_archival=is_archival,
             )
         )
         cue_idx += 1
@@ -348,6 +406,7 @@ def build_cue_sheet(
                 role="credits",
                 visual_note=vnotes.get("credits", ""),
                 library_profiles=library_profiles,
+                is_archival=is_archival,
             )
         )
 

@@ -14,6 +14,7 @@ NoNewPrivileges=true
 DropCapability=ALL
 Tmpfs=/tmp:rw,size=512m
 Environment=ACE_STEP_URL=http://10.0.1.28:6893
+Environment=ACE_STEP_URLS=http://10.0.1.28:6893,http://100.73.176.79:6893
 Environment=ACE_STEP_TOKEN_FILE=/run/secrets/worker-token
 Volume=/srv/kinolab-studio/projects:/studio/projects:rw
 Volume=/srv/media/ai-video/music:/models/music:ro
