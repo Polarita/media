@@ -140,7 +140,10 @@ def _compile_timeline(
         chapters = plan["chapters"]
     total_dur = max(0.5, cursor)
 
-    with tempfile.TemporaryDirectory(prefix="kinolab_master_", dir="/tmp") as tmpdir:
+    music = _find_music() if (ext_audio is None and audio_mode == "music_cc") else None
+    needs_part_audio = (ext_audio is None) and (music is None)
+
+    with tempfile.TemporaryDirectory(prefix=".tmp_master_", dir=str(out_p.parent)) as tmpdir:
         tmp = Path(tmpdir)
         part_files: list[Path] = []
         for idx, seg in enumerate(compiled_segs):
@@ -173,14 +176,23 @@ def _compile_timeline(
                 vf_parts.append(f"fade=t=out:st={dur - fade_s:.2f}:d={fade_s:.2f}")
             vf = ",".join(vf_parts)
 
-            has_a = (not ext_audio) and _has_audio_stream(src) and seg["role"] == "main" and audio_mode not in ("music_cc", "mute")
-            if has_a:
+            has_a = needs_part_audio and _has_audio_stream(src) and seg["role"] == "main" and audio_mode not in ("music_cc", "mute")
+            if not needs_part_audio:
+                cmd = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
+                    "-vf", vf,
+                    "-map", "0:v:0", "-an",
+                    "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-threads", "4",
+                    str(part),
+                ]
+            elif has_a:
                 cmd = [
                     "ffmpeg", "-y", "-v", "error",
                     "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
                     "-vf", vf,
                     "-af", f"aresample=48000,aformat=channel_layouts=stereo,afade=t=in:st=0:d={min(0.4, fade_s):.2f},afade=t=out:st={max(0.0, dur - 0.4):.2f}:d={min(0.4, fade_s):.2f}",
-                    "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                    "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-threads", "4",
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                     str(part),
                 ]
@@ -190,9 +202,10 @@ def _compile_timeline(
                     "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
                     "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
                     "-vf", vf,
-                    "-map", "0:v:0", "-map", "1:a:0", "-shortest",
-                    "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-threads", "4",
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    "-t", f"{dur:.3f}",
                     str(part),
                 ]
             subprocess.run(cmd, check=True)
@@ -219,17 +232,15 @@ def _compile_timeline(
             audio_input_idx = 1
             inputs += ["-i", str(ext_audio)]
             audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-        else:
-            music = _find_music() if audio_mode == "music_cc" else None
-            if music is not None:
-                audio_input_idx = 1
-                inputs += ["-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(music)]
-                fade_out_st = max(0.0, total_dur - 2.2)
-                audio_filter_args = ["-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.2f}:d=2.0"]
-                audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-            elif audio_mode != "mute":
-                audio_filter_args = ["-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11"]
-                audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        elif music is not None:
+            audio_input_idx = 1
+            inputs += ["-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(music)]
+            fade_out_st = max(0.0, total_dur - 2.2)
+            audio_filter_args = ["-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.2f}:d=2.0"]
+            audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        elif audio_mode != "mute":
+            audio_filter_args = ["-af", f"loudnorm=I={loudnorm_lufs}:TP=-1.5:LRA=11"]
+            audio_codec_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 
         meta_idx = 1 + (1 if audio_input_idx == 1 else 0)
         inputs += ["-i", str(meta_file)]

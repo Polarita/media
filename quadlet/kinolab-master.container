@@ -28,7 +28,7 @@ HealthRetries=3
 [Service]
 Restart=always
 RestartSec=5
-MemoryMax=1536M
+MemoryMax=3072M
 TimeoutStartSec=120
 
 [Install]

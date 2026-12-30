@@ -15,7 +15,7 @@ import noisereduce as nr
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter, sosfilt, sosfilt_zi
 
 from studio_core.mcp_server import MCPRegistry
 
@@ -111,20 +111,41 @@ def tool_generate_foley(project_id: str, duration_s: float, out_path: str, style
 
     rng = np.random.default_rng(1991)
     n = int(round(dur * sr))
-    t = np.arange(n, dtype=np.float64) / sr
-    # Soft warm room tone (low-passed pink-ish noise) + subtle 18/25 fps film gate texture for retro8mm
-    white_l = rng.normal(0.0, 1.0, n)
-    white_r = rng.normal(0.0, 1.0, n)
+    block_n = sr * 10
+    is_retro = style == "retro8mm"
+    gain = 0.018 if is_retro else 0.006
     sos = butter(3, [90.0, 1400.0], btype="bandpass", fs=sr, output="sos")
-    room_l = sosfiltfilt(sos, white_l) * 0.018
-    room_r = sosfiltfilt(sos, white_r) * 0.018
-    if style == "retro8mm":
-        pulse = (np.maximum(0.0, np.sin(2 * np.pi * 18.0 * t)) ** 24) * 0.008
-        room_l += pulse
-        room_r += pulse * 0.85
-    stereo = np.stack([room_l, room_r], axis=-1).astype(np.float32)
-    sf.write(str(dst), stereo, sr, subtype="PCM_16")
-    return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": "local_8mm_foley_bed", "style": style}
+    zi_l = sosfilt_zi(sos) * 0.0
+    zi_r = sosfilt_zi(sos) * 0.0
+    tmp_dst = dst.with_suffix(".tmp.wav")
+    try:
+        with sf.SoundFile(str(tmp_dst), mode="w", samplerate=sr, channels=2, subtype="PCM_16") as wf:
+            offset = 0
+            while offset < n:
+                m = min(block_n, n - offset)
+                white_l = rng.standard_normal(m)
+                white_r = rng.standard_normal(m)
+                room_l, zi_l = sosfilt(sos, white_l, zi=zi_l)
+                room_r, zi_r = sosfilt(sos, white_r, zi=zi_r)
+                room_l *= gain
+                room_r *= gain
+                if is_retro:
+                    t = (np.arange(m, dtype=np.float64) + offset) / sr
+                    pulse = (np.maximum(0.0, np.sin(2 * np.pi * 18.0 * t)) ** 24) * 0.008
+                    room_l += pulse
+                    room_r += pulse * 0.85
+                block = np.empty((m, 2), dtype=np.float32)
+                block[:, 0] = room_l
+                block[:, 1] = room_r
+                wf.write(block)
+                offset += m
+        os.replace(str(tmp_dst), str(dst))
+    except Exception:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+        raise
+    engine = "local_8mm_foley_bed" if is_retro else "local_room_tone"
+    return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": engine, "style": style}
 
 
 def _measure_lufs(path: Path) -> float | None:

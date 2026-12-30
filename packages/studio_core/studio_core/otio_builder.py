@@ -260,12 +260,21 @@ def extract_render_plan(otio_path: str | Path) -> dict[str, Any]:
             "underwater_strength": float(kmeta.get("underwater_strength", 0.0) or 0.0),
         })
 
+    raw_chapters = meta.get("chapters") or []
+    chapters: list[dict[str, Any]] = [
+        {
+            "title": str(ch.get("title", "Kapitola")),
+            "start_s": float(ch.get("start_s", 0.0)),
+            "end_s": float(ch.get("end_s", 0.0)),
+        }
+        for ch in raw_chapters
+    ]
     return {
-        "title": meta.get("title", tl.name),
-        "fps": fps,
-        "audio_mode": meta.get("audio_mode", "music_cc"),
+        "title": str(meta.get("title", tl.name) or ""),
+        "fps": float(fps),
+        "audio_mode": str(meta.get("audio_mode", "music_cc")),
         "fade_duration_s": float(meta.get("fade_duration_s", 0.75)),
-        "chapters": meta.get("chapters", []),
-        "total_duration_s": meta.get("total_duration_s", 0.0),
+        "chapters": chapters,
+        "total_duration_s": float(meta.get("total_duration_s", 0.0) or 0.0),
         "segments": segments,
     }
