@@ -202,16 +202,49 @@ def _extract_frame(path: Path, ts_s: float) -> np.ndarray | None:
     return bgr
 
 
-def _measure_metrics(bgr: np.ndarray) -> tuple[float, float, float, bool]:
+def _measure_metrics(bgr: np.ndarray) -> dict[str, Any]:
+    """Distribution-based B&W/quality metrics in CIE Lab so neutral scenes with colorful subjects aren't misclassified."""
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     a = lab[:, :, 1] - 128.0
     b = lab[:, :, 2] - 128.0
-    chroma = float(np.mean(np.sqrt(a * a + b * b)))
+    chroma_map = np.sqrt(a * a + b * b)
+    mean_chroma = float(np.mean(chroma_map))
+    p95_chroma = float(np.percentile(chroma_map, 95))
+    color_pixel_ratio = float(np.mean(chroma_map >= 12.0))
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     brightness = float(np.mean(gray))
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    is_bw = chroma < 7.0
-    return round(chroma, 2), round(brightness, 1), round(sharpness, 1), is_bw
+    is_bw = (mean_chroma < 5.0 and p95_chroma < 10.0 and color_pixel_ratio < 0.025)
+    return {
+        "mean_chroma": round(mean_chroma, 2),
+        "p95_chroma": round(p95_chroma, 2),
+        "color_pixel_ratio": round(color_pixel_ratio, 4),
+        "brightness": round(brightness, 1),
+        "sharpness": round(sharpness, 1),
+        "is_bw": bool(is_bw),
+    }
+
+
+def _measure_scene_metrics(frames: list[np.ndarray]) -> dict[str, Any]:
+    """Aggregate color/quality metrics across 1-3 sampled frames of a scene."""
+    per_frame = [_measure_metrics(f) for f in frames if f is not None and f.size > 0]
+    if not per_frame:
+        return {
+            "mean_chroma": 0.0,
+            "p95_chroma": 0.0,
+            "color_pixel_ratio": 0.0,
+            "brightness": 0.0,
+            "sharpness": 0.0,
+            "is_bw": False,
+        }
+    return {
+        "mean_chroma": round(float(np.median([m["mean_chroma"] for m in per_frame])), 2),
+        "p95_chroma": round(float(max(m["p95_chroma"] for m in per_frame)), 2),
+        "color_pixel_ratio": round(float(max(m["color_pixel_ratio"] for m in per_frame)), 4),
+        "brightness": round(float(np.median([m["brightness"] for m in per_frame])), 1),
+        "sharpness": round(float(np.median([m["sharpness"] for m in per_frame])), 1),
+        "is_bw": all(bool(m["is_bw"]) for m in per_frame),
+    }
 
 
 @mcp.register(
@@ -575,22 +608,32 @@ def tool_analyze_video(
         st, en = it["start_s"], it["end_s"]
         mid = st + (en - st) * 0.5
         bgr = _extract_frame(path, mid)
-        chroma = brightness = sharpness = 0.0
+        chroma = p95_chroma = color_pixel_ratio = brightness = sharpness = 0.0
         is_bw = False
         kf_rel: str | None = None
         if bgr is not None:
-            fh, fw = bgr.shape[:2]
-            sx0 = int(fw * (cx / max(1, info["width"])))
-            sx1 = int(fw * ((cx + cw) / max(1, info["width"])))
-            sy0 = int(fh * (cy / max(1, info["height"])))
-            sy1 = int(fh * ((cy + ch) / max(1, info["height"])))
-            roi = bgr[sy0:max(sy0 + 1, sy1), sx0:max(sx0 + 1, sx1)] if sx1 > sx0 + 10 and sy1 > sy0 + 10 else bgr
-            chroma, brightness, sharpness, is_bw = _measure_metrics(roi)
+            bgr_prev = _extract_frame(path, max(st, mid - 1.0)) if (en - st) >= 2.6 else None
+            bgr_next = _extract_frame(path, min(en - 0.1, mid + 1.0)) if (en - st) >= 2.6 else None
+
+            def _crop_roi(frame: np.ndarray) -> np.ndarray:
+                fh, fw = frame.shape[:2]
+                sx0 = int(fw * (cx / max(1, info["width"])))
+                sx1 = int(fw * ((cx + cw) / max(1, info["width"])))
+                sy0 = int(fh * (cy / max(1, info["height"])))
+                sy1 = int(fh * ((cy + ch) / max(1, info["height"])))
+                return frame[sy0:max(sy0 + 1, sy1), sx0:max(sx0 + 1, sx1)] if sx1 > sx0 + 10 and sy1 > sy0 + 10 else frame
+
+            sample_rois = [_crop_roi(f) for f in (bgr_prev, bgr, bgr_next) if f is not None]
+            m = _measure_scene_metrics(sample_rois)
+            chroma = m["mean_chroma"]
+            p95_chroma = m["p95_chroma"]
+            color_pixel_ratio = m["color_pixel_ratio"]
+            brightness = m["brightness"]
+            sharpness = m["sharpness"]
+            is_bw = m["is_bw"]
             kf_name = f"scene_{idx:03d}.jpg"
             cv2.imwrite(str(kf_dir / kf_name), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
             kf_rel = f"keyframes/{kf_name}"
-            bgr_prev = _extract_frame(path, max(st, mid - 1.0)) if (en - st) >= 2.6 else None
-            bgr_next = _extract_frame(path, min(en - 0.1, mid + 1.0)) if (en - st) >= 2.6 else None
             desc = describe_scene(
                 bgr_mid=bgr, bgr_prev=bgr_prev, bgr_next=bgr_next,
                 is_bw=is_bw, brightness=brightness, chroma=chroma, sharpness=sharpness,
@@ -623,6 +666,8 @@ def tool_analyze_video(
                 duration_s=round(max(0.1, en - st), 3),
                 is_bw=is_bw,
                 mean_chroma=chroma,
+                p95_chroma=p95_chroma,
+                color_pixel_ratio=color_pixel_ratio,
                 brightness=brightness,
                 sharpness=sharpness,
                 keyframe_relpath=kf_rel,
@@ -695,6 +740,13 @@ def tool_describe_existing_scenes(project_id: str) -> dict[str, Any]:
         mid = sc.start_s + sc.duration_s * 0.5
         bgr_prev = _extract_frame(src_path, max(sc.start_s, mid - 1.0)) if (can_read_video and sc.duration_s >= 2.6) else None
         bgr_next = _extract_frame(src_path, min(sc.end_s - 0.1, mid + 1.0)) if (can_read_video and sc.duration_s >= 2.6) else None
+        m = _measure_metrics(bgr)
+        sc.is_bw = m["is_bw"]
+        sc.mean_chroma = m["mean_chroma"]
+        sc.p95_chroma = m["p95_chroma"]
+        sc.color_pixel_ratio = m["color_pixel_ratio"]
+        sc.brightness = m["brightness"]
+        sc.sharpness = m["sharpness"]
         desc = describe_scene(
             bgr_mid=bgr, bgr_prev=bgr_prev, bgr_next=bgr_next,
             is_bw=sc.is_bw, brightness=sc.brightness, chroma=sc.mean_chroma, sharpness=sc.sharpness,

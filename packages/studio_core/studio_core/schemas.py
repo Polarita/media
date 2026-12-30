@@ -23,6 +23,8 @@ class SceneInfo(BaseModel):
     duration_s: float
     is_bw: bool = False
     mean_chroma: float = 0.0
+    p95_chroma: float = 0.0
+    color_pixel_ratio: float = 0.0
     brightness: float = 0.0
     sharpness: float = 0.0
     keyframe_relpath: Optional[str] = None

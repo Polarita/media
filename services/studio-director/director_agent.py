@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from studio_core.schemas import (
     ChapterSpec,
@@ -38,42 +39,39 @@ def _fmt_range(st: float, en: float) -> str:
     return f"{int(st // 60):02d}:{int(st % 60):02d} – {int(en // 60):02d}:{int(en % 60):02d}"
 
 
-def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", source_name: str = "") -> DirectorScript:
-    title, year = _guess_title_and_year(source_name or analysis.input_path)
+def classify_video_treatment(analysis: VideoAnalysis, year_int: int = 0) -> dict[str, Any]:
+    """Classify source footage cleanly into archival_restore / underwater_grade / digital_modern."""
     scenes = analysis.scenes
-    has_bw = any(s.is_bw for s in scenes)
-    has_color = any(not s.is_bw for s in scenes)
+    total_dur_s = max(0.1, sum(s.duration_s for s in scenes) if scenes else analysis.duration_s)
+    bw_duration_s = sum(s.duration_s for s in scenes if s.is_bw)
+    bw_duration_ratio = bw_duration_s / total_dur_s
     uw_count = sum(1 for s in scenes if getattr(s, "is_underwater", False))
     avg_sharpness = (sum(s.sharpness for s in scenes) / len(scenes)) if scenes else 100.0
 
-    # AI decision: is heavy AI video restoration needed?
-    year_int = int(year) if year.isdigit() else 0
     codec = (analysis.codec_name or "").upper() or "VIDEO"
     field_order = (analysis.field_order or "").lower()
     is_interlaced = field_order not in ("", "progressive", "unknown")
-    is_old_or_archival = (
-        bool(has_bw)
-        or (0 < analysis.height <= 576)
-        or (0 < year_int < 2010)
-        or is_interlaced
-        or (avg_sharpness < 45.0 and analysis.height < 1080)
-    )
+    is_sd = 0 < analysis.height <= 576
+    is_archival_year = 0 < year_int < 2010
+    is_soft_non_hd = avg_sharpness < 45.0 and analysis.height < 1080
+    is_modern_hd = analysis.height >= 1080 and not is_interlaced and (year_int >= 2015 or avg_sharpness >= 150.0)
+    has_archival_bw = (bw_duration_ratio >= 0.35) if is_modern_hd else (bw_duration_ratio >= 0.15 and bw_duration_s >= 8.0)
+    is_archival = is_sd or is_interlaced or is_archival_year or is_soft_non_hd or has_archival_bw
 
-    resolved_style = style if style in ("retro8mm", "classic", "modern") else "retro8mm"
-    if is_old_or_archival:
+    if is_archival:
         treatment_mode = "archival_restore"
         needs_ai_remaster = True
         underwater_correction = uw_count > 0
         reasons = []
-        if has_bw:
-            reasons.append("černobílé záběry")
-        if 0 < analysis.height <= 576:
+        if has_archival_bw:
+            reasons.append(f"černobílé archivní záběry ({int(round(bw_duration_ratio * 100))} % stopáže)")
+        if is_sd:
             reasons.append(f"nízké SD rozlišení {analysis.width}×{analysis.height}")
-        if 0 < year_int < 2010:
+        if is_archival_year:
             reasons.append(f"archivní ročník {year_int}")
         if is_interlaced:
             reasons.append(f"prokládaný obraz ({field_order})")
-        if avg_sharpness < 45.0 and analysis.height < 1080:
+        if is_soft_non_hd:
             reasons.append(f"nižší ostrost ({avg_sharpness:.0f})")
         treatment_reason = f"Doporučen plný AI remaster obrazu ({', '.join(reasons)})."
         if uw_count > 0:
@@ -82,8 +80,6 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
         treatment_mode = "underwater_grade"
         needs_ai_remaster = False
         underwater_correction = True
-        if year_int >= 2015 and resolved_style == "retro8mm":
-            resolved_style = "modern"
         treatment_reason = (
             f"Moderní digitální záznam ({analysis.width}×{analysis.height} {codec}) — "
             f"těžký AI remaster obrazu není nutný (přeskočeno). "
@@ -93,16 +89,45 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
         treatment_mode = "digital_modern"
         needs_ai_remaster = False
         underwater_correction = False
-        if year_int >= 2015 and resolved_style == "retro8mm":
-            resolved_style = "modern"
         treatment_reason = (
             f"Moderní digitální HD/4K záznam ({analysis.width}×{analysis.height} {codec}) — "
             f"těžký AI remaster obrazu není nutný (přeskočeno), použije se čistý střih, titulky, hudba a EBU R128 master."
         )
 
-    # Build chapters: prefer named subfolders when present, else B&W/color + underwater separation
+    return {
+        "treatment_mode": treatment_mode,
+        "needs_ai_remaster": needs_ai_remaster,
+        "underwater_correction": underwater_correction,
+        "treatment_reason": treatment_reason,
+        "is_archival": is_archival,
+        "has_archival_bw": has_archival_bw,
+        "bw_duration_ratio": round(bw_duration_ratio, 4),
+        "uw_count": uw_count,
+    }
+
+
+def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", source_name: str = "") -> DirectorScript:
+    title, year = _guess_title_and_year(source_name or analysis.input_path)
+    scenes = analysis.scenes
+    has_color = any(not s.is_bw for s in scenes)
+    year_int = int(year) if year.isdigit() else 0
+
+    cls = classify_video_treatment(analysis, year_int=year_int)
+    is_archival = bool(cls["is_archival"])
+    has_archival_bw = bool(cls["has_archival_bw"])
+    uw_count = int(cls["uw_count"])
+    treatment_mode = cls["treatment_mode"]
+    needs_ai_remaster = bool(cls["needs_ai_remaster"])
+    underwater_correction = bool(cls["underwater_correction"])
+    treatment_reason = cls["treatment_reason"]
+
+    resolved_style = style if style in ("retro8mm", "classic", "modern") else "retro8mm"
+    if not is_archival and resolved_style == "retro8mm":
+        resolved_style = "modern"
+
+    # Build chapters: prefer named subfolders when present, else state-based grouping
     chapters: list[ChapterSpec] = []
-    named_subdirs = { (s.source_subdir or "").strip() for s in scenes if (s.source_subdir or "").strip() }
+    named_subdirs = {(s.source_subdir or "").strip() for s in scenes if (s.source_subdir or "").strip()}
     if scenes and named_subdirs:
         cur_sub = (scenes[0].source_subdir or "").strip()
         cur_start = scenes[0].start_s
@@ -113,7 +138,11 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
             if sc_sub == cur_sub:
                 cur_end = sc.end_s
             else:
-                ch_label = cur_sub.split("/")[-1] if cur_sub else ("Pod hladinou" if any(x.is_underwater for x in scenes if x.start_s >= cur_start and x.end_s <= cur_end) else "Hlavní záběry")
+                ch_label = cur_sub.split("/")[-1] if cur_sub else (
+                    "Pod hladinou"
+                    if any(x.is_underwater for x in scenes if x.start_s >= cur_start and x.end_s <= cur_end)
+                    else "Hlavní záběry"
+                )
                 chapters.append(
                     ChapterSpec(
                         index=ch_idx,
@@ -143,7 +172,7 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
         )
     elif scenes:
         def _state(sc) -> tuple[bool, bool]:
-            return (bool(sc.is_bw), bool(getattr(sc, "is_underwater", False)))
+            return (bool(sc.is_bw) if is_archival else False, bool(getattr(sc, "is_underwater", False)))
 
         cur_state = _state(scenes[0])
         cur_start = scenes[0].start_s
@@ -159,6 +188,8 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
                     ch_label = "Pod hladinou"
                 elif uw_count > 0:
                     ch_label = "Nad hladinou"
+                elif not is_archival:
+                    ch_label = "Úvod" if ch_idx == 1 else f"Část {ch_idx}"
                 elif cur_bw:
                     ch_label = "Černobílý úvod" if ch_idx == 1 else "Černobílá vzpomínka"
                 else:
@@ -185,6 +216,8 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
             ch_label = "Návrat nad hladinu"
         elif ch_idx > 1:
             ch_label = "Finále"
+        elif not is_archival:
+            ch_label = "Hlavní film"
         else:
             ch_label = "Archivní záznam" if not cur_bw else "Černobílá vzpomínka"
         chapters.append(
@@ -213,15 +246,26 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
                 inserted += 1
 
     desc_parts = ["Rodinný film zpracovaný v KinoLab Studio 2027."]
-    if has_bw and has_color:
+    if has_archival_bw and has_color:
         desc_parts.append("Obsahuje kombinaci černobílých i barevných částí.")
-    elif has_bw:
+    elif has_archival_bw:
         desc_parts.append("Původně černobílý záznam s automatickou AI kolorizací.")
     if uw_count > 0:
         desc_parts.append(f"Obsahuje {uw_count} podvodních záběrů s barevnou korekcí.")
 
-    mood = "ambient coastal documentary" if uw_count > 0 else ("nostalgic 90s retro" if year.startswith("199") else "warm archival cinema")
-    intro_sub = f"Rodinný archiv{' · Restaurováno' if needs_ai_remaster else (' · Podvodní edice' if uw_count > 0 else '')}"
+    if uw_count > 0:
+        mood = "ambient coastal documentary"
+    elif year.startswith("199"):
+        mood = "nostalgic 90s retro"
+    elif is_archival:
+        mood = "warm archival cinema"
+    else:
+        mood = "warm cinematic modern"
+
+    if is_archival:
+        intro_sub = f"Rodinný archiv{' · Restaurováno' if needs_ai_remaster else ''}"
+    else:
+        intro_sub = "Rodinný film · Podvodní edice" if uw_count > 0 else "Rodinný film"
     credits_sub = f"{title} · {'Restaurováno' if needs_ai_remaster else 'Sestříháno'} v KinoLab Studio 2027"
     return DirectorScript(
         title=title,
@@ -256,7 +300,7 @@ def generate_director_script(analysis: VideoAnalysis, style: str = "retro8mm", s
         music_mood=mood,
         fade_duration_s=0.75,
         audio_mode="music_cc",
-        restore_params=RestoreParams(auto_colorize_bw=has_bw),
+        restore_params=RestoreParams(auto_colorize_bw=has_archival_bw),
         treatment_mode=treatment_mode,
         needs_ai_remaster=needs_ai_remaster,
         underwater_correction=underwater_correction,
