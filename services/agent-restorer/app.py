@@ -52,6 +52,7 @@ ORCH = CheckpointOrchestrator(
     upload_chunk_job=BROKER.upload_chunk_job,
     download_job_output=BROKER.download_job_output,
     delete_job_files=BROKER.delete_job_files,
+    flush_worker_vram=BROKER.flush_worker_vram,
 )
 
 app = FastAPI(title="KinoLab Studio — agent-restorer")
@@ -150,6 +151,15 @@ def tool_resume_job(job_id: str) -> dict[str, Any]:
 )
 def tool_cancel_job(job_id: str) -> dict[str, Any]:
     return {"ok": bool(ORCH.cancel_job(job_id))}
+
+
+@mcp.register(
+    name="flush_vram",
+    description="Uvolni VRAM na vzdalenem GPU workeru wendyho-pc (bez preruseni bezici ulohy).",
+    input_schema={"type": "object", "properties": {}},
+)
+def tool_flush_vram() -> dict[str, Any]:
+    return BROKER.flush_worker_vram()
 
 
 app.include_router(mcp.router())

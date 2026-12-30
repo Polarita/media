@@ -127,6 +127,7 @@ class CheckpointOrchestrator:
         upload_chunk_job: Optional[Callable[..., dict]] = None,
         download_job_output: Optional[Callable[..., int]] = None,
         delete_job_files: Optional[Callable[..., None]] = None,
+        flush_worker_vram: Optional[Callable[..., dict]] = None,
     ):
         self.jobs = jobs
         self.cancel_events = cancel_events
@@ -139,6 +140,7 @@ class CheckpointOrchestrator:
         self.upload_chunk_job = upload_chunk_job
         self.download_job_output = download_job_output
         self.delete_job_files = delete_job_files
+        self.flush_worker_vram = flush_worker_vram
         self._reg_lock = threading.Lock()
         self._active_threads: dict[str, threading.Thread] = {}
         self._remote_ids: dict[str, Optional[str]] = {}
@@ -909,3 +911,9 @@ class CheckpointOrchestrator:
             m["error"] = str(e)
             self._save_manifest(m)
             self._update_job(job_id, self._manifest_to_job_view(m))
+        finally:
+            if self.flush_worker_vram is not None:
+                try:
+                    self.flush_worker_vram()
+                except Exception:
+                    pass

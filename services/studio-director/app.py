@@ -27,6 +27,7 @@ from studio_core.schemas import (
 )
 
 PROJECTS_DIR = Path("/studio/projects")
+MUSIC_COMPOSE_TIMEOUT_S = float(os.environ.get("KINOLAB_MUSIC_TIMEOUT_S", "3600.0"))
 ALLOWED_MEDIA_ROOTS = [
     Path("/media/Videa-nestrihana").resolve(),
     Path("/media/Filmy").resolve(),
@@ -747,7 +748,7 @@ def api_compose_audio(pid: str, req: ComposeAudioReq = ComposeAudioReq()) -> dic
                     "backend": req.backend,
                     "target_duration_s": dur,
                 },
-                timeout=1800.0,
+                timeout=MUSIC_COMPOSE_TIMEOUT_S,
             )
         elif req.mode == "beat_cut":
             lib = MCP_AGENTS["composer"].call_tool("list_music_library", {}, timeout=15.0)
@@ -791,7 +792,7 @@ def api_compose_audio(pid: str, req: ComposeAudioReq = ComposeAudioReq()) -> dic
                 "ducking": bool(nar_p),
                 "target_lufs": req.target_lufs,
             },
-            timeout=180.0,
+            timeout=600.0,
         )
     except MCPClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -1146,6 +1147,15 @@ def api_cancel_restore(pid: str) -> dict[str, Any]:
     return {"ok": bool(res.get("ok")), "project": proj.model_dump()}
 
 
+def _flush_remote_vram(target: str = "all") -> None:
+    targets = ("restorer", "composer") if target == "all" else (target,)
+    for name in targets:
+        try:
+            MCP_AGENTS[name].call_tool("flush_vram", {}, timeout=15.0)
+        except Exception:
+            pass
+
+
 def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) -> None:
     pid = item["project_id"]
     mode = item["mode"]
@@ -1156,6 +1166,13 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
 
     item_style = str(item.get("style") or "retro8mm")
 
+    try:
+        _run_queue_item_body(pid, mode, item_style, update_cb, _check_cancel, is_cancelled_cb)
+    finally:
+        _flush_remote_vram("all")
+
+
+def _run_queue_item_body(pid: str, mode: str, item_style: str, update_cb: Any, _check_cancel: Any, is_cancelled_cb: Any) -> None:
     if mode == "prepare_proxy":
         update_cb("Analyzuji scény (CV/VLM)…", 10)
         api_analyze_project(pid, AnalyzeReq(auto_script=True, style=item_style))
@@ -1170,7 +1187,9 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
         _check_cancel()
 
         update_cb("Skládám hudbu a mixuji (-14 LUFS)…", 62)
+        _flush_remote_vram("restorer")
         api_compose_audio(pid, ComposeAudioReq(mode="thematic", backend="auto", target_duration_s=43.5))
+        _flush_remote_vram("composer")
         _check_cancel()
 
         update_cb("Kompiluji 480p Proxy náhled…", 80)
@@ -1235,8 +1254,10 @@ def _run_queue_item(item: dict[str, Any], update_cb: Any, is_cancelled_cb: Any) 
 
     _check_cancel()
     update_cb("Skládám plný tematický soundtrack…", 68)
+    _flush_remote_vram("restorer")
     api_plan_music(pid, PlanMusicReq())
     api_compose_audio(pid, ComposeAudioReq(mode="thematic", backend="auto"))
+    _flush_remote_vram("composer")
     _check_cancel()
 
     update_cb("Renderuji 1080p titulky a Master…", 80)

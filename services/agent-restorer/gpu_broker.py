@@ -228,3 +228,34 @@ class GPUBroker:
                 client.delete(url, headers=headers)
         except Exception:
             pass
+
+    def flush_worker_vram(
+        self,
+        base_url: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        token = self.read_token()
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        with self._lock:
+            last_url = self._cache.get("url")
+        if base_url:
+            urls = [base_url.rstrip("/")]
+        else:
+            urls = ([last_url] if last_url in WORKER_URLS else []) + [u for u in WORKER_URLS if u != last_url]
+        last_err: Exception = RuntimeError("No worker URL configured")
+        for url in urls:
+            try:
+                with httpx.Client(timeout=httpx.Timeout(timeout, connect=4.0)) as client:
+                    r = client.post(f"{url}/api/vram/flush", headers=headers)
+                    if r.status_code == 200:
+                        data = r.json()
+                        if isinstance(data, dict):
+                            data["url"] = url
+                            return data
+                        return {"flushed": True, "url": url}
+                    last_err = RuntimeError(f"HTTP {r.status_code}")
+            except Exception as e:
+                last_err = e
+        return {"flushed": False, "error": str(last_err)}

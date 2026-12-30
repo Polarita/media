@@ -82,6 +82,31 @@ def _check_ace_step_health(timeout_s: float = 1.5) -> dict[str, Any]:
     return {"configured": True, "online": False, "url": None, "error": last_err}
 
 
+def _flush_ace_step_vram(timeout_s: float = 10.0) -> dict[str, Any]:
+    if not ACE_STEP_URLS:
+        return {"flushed": False, "configured": False}
+    headers: dict[str, str] = {}
+    tok = _read_ace_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    last_err = ""
+    for url in ACE_STEP_URLS:
+        try:
+            with httpx.Client(timeout=httpx.Timeout(timeout_s, connect=4.0)) as c:
+                r = c.post(f"{url}/vram/flush", headers=headers)
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict):
+                        data["url"] = url
+                        return data
+                    return {"flushed": True, "url": url}
+                last_err = f"HTTP {r.status_code}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+    logger.warning("ACE-Step VRAM flush failed: %s", last_err)
+    return {"flushed": False, "configured": True, "error": last_err}
+
+
 def _profile_track(mp3_path: Path) -> dict[str, Any]:
     key = f"{mp3_path.name}:{mp3_path.stat().st_size}:{int(mp3_path.stat().st_mtime)}"
     with _profile_lock:
@@ -717,6 +742,9 @@ def tool_compose_thematic_score(
     except Exception:
         tmp_dst.unlink(missing_ok=True)
         raise
+    finally:
+        if ACE_STEP_URLS and use_ace:
+            _flush_ace_step_vram()
 
     os.replace(str(tmp_dst), str(dst))
     cs_path.write_text(sheet.model_dump_json(indent=2), encoding="utf-8")
@@ -788,7 +816,11 @@ def tool_compose_score(project_id: str, target_duration_s: float, out_path: str,
     dst.parent.mkdir(parents=True, exist_ok=True)
     dur = max(2.0, float(target_duration_s))
     cue = MusicCue(index=0, label="main", start_s=0.0, end_s=dur, mood=mood, genre=mood, bpm=bpm, energy=0.55, prompt=f"Instrumental {mood}, {bpm} BPM, no vocals")
-    ace_raw = _try_ace_step(cue, dur)
+    try:
+        ace_raw = _try_ace_step(cue, dur)
+    finally:
+        if ACE_STEP_URLS:
+            _flush_ace_step_vram()
     if ace_raw is not None:
         audio = _fit_and_shape_audio(ace_raw, int(round(dur * 48000)), energy=0.65, dialogue_density=0.0, sr=48000)
         sf.write(str(dst), audio, 48000, subtype="PCM_16")
@@ -802,6 +834,15 @@ def tool_compose_score(project_id: str, target_duration_s: float, out_path: str,
         audio[-fo_n:] *= np.linspace(1.0, 0.0, fo_n, dtype=np.float32)[:, None]
     sf.write(str(dst), audio, 48000, subtype="PCM_16")
     return {"output_path": str(dst), "duration_s": round(dur, 3), "engine": "synth_thematic", "mood": mood, "bpm": bpm}
+
+
+@mcp.register(
+    name="flush_vram",
+    description="Uvolni VRAM po ACE-Step 1.5 na wendyho-pc (bez preruseni bezici ulohy).",
+    input_schema={"type": "object", "properties": {}},
+)
+def tool_flush_vram() -> dict[str, Any]:
+    return _flush_ace_step_vram()
 
 
 app.include_router(mcp.router())
